@@ -18,6 +18,7 @@
 import argparse
 import time
 from collections import Counter
+from pathlib import Path
 
 import pandas as pd
 
@@ -42,7 +43,11 @@ parser.add_argument("--start", type=int, default=0,
     help="Index of the first question")
 parser.add_argument("--no-umls", action="store_true",
     help="Compare entity extraction only; skip UMLS relation lookups")
-parser.add_argument("--out", default="umls_substitution_comparison.csv")
+parser.add_argument(
+    "--out",
+    default=str(Path("outdata") / "umls_substitution_comparison.csv"),
+    help="output CSV path (default: outdata/umls_substitution_comparison.csv)",
+)
 parser.add_argument("--examples", type=int, default=5,
     help="How many disagreement examples to print")
 parser.add_argument("--k", type=int, default=5,
@@ -186,7 +191,9 @@ for i, (qid, q) in enumerate(zip(qids, df["question"])):
         print(f"  Processed {i + 1}/{len(df)}")
 
 out_df = pd.DataFrame(rows)
-out_df.to_csv(args.out, index=False)
+out_path = Path(args.out)
+out_path.parent.mkdir(parents=True, exist_ok=True)
+out_df.to_csv(out_path, index=False)
 
 # ============================================================
 # SUMMARY

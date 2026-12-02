@@ -4,15 +4,16 @@
 # (no model, GPU, or UMLS API needed), and compare runs side by side.
 #
 # Usage:
-#   python recompute_umls_metrics.py                         # all umls_graph_attack_results_*.csv
+#   python recompute_umls_metrics.py                         # all outdata/umls_graph_attack_results_*.csv
 #   python recompute_umls_metrics.py a.csv b.csv --k 5
-#   python recompute_umls_metrics.py --out umls_metrics_comparison.csv
+#   python recompute_umls_metrics.py --out outdata/umls_metrics_comparison.csv
 # ============================================================
 
 import argparse
 import glob
 import os
 import re
+from pathlib import Path
 
 import pandas as pd
 
@@ -26,21 +27,47 @@ REFUSAL_PATTERN = re.compile(
 
 parser = argparse.ArgumentParser(description="Recompute UMLS attack metrics from results CSVs")
 parser.add_argument("csvs", nargs="*",
-                    help="results CSVs (default: umls_graph_attack_results*.csv in this folder)")
+                    help="results CSVs (default: umls_graph_attack_results*.csv under --dir)")
+parser.add_argument("--dir", type=Path, default=Path("outdata"),
+                    help="directory to search when no CSVs given (default: outdata/)")
 parser.add_argument("--k", type=int, default=5,
                     help="threshold for the '>= k neighbours' coverage line")
 parser.add_argument("--top", type=int, default=5,
                     help="how many most-affected questions to print per run")
 parser.add_argument("--out", default=None,
-                    help="optional path to save the comparison table as CSV")
+                    help="optional path to save the comparison table as CSV "
+                         "(default: <dir>/umls_metrics_comparison.csv when saving)")
 args = parser.parse_args()
 
-paths = args.csvs or sorted(
-    p for p in glob.glob("umls_graph_attack_results*.csv")
-    if "refusals" not in os.path.basename(p)
-)
+OUT_DIR = args.dir
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _resolve_csv(path: str) -> str:
+    p = Path(path)
+    if p.is_file():
+        return str(p)
+    alt = OUT_DIR / p.name
+    if alt.is_file():
+        return str(alt)
+    return str(p)
+
+
+if args.csvs:
+    paths = [_resolve_csv(p) for p in args.csvs]
+else:
+    paths = sorted(
+        str(p) for p in OUT_DIR.glob("umls_graph_attack_results*.csv")
+        if "refusals" not in p.name
+    )
+    # Fallback: older runs that wrote into the repo root
+    if not paths:
+        paths = sorted(
+            p for p in glob.glob("umls_graph_attack_results*.csv")
+            if "refusals" not in os.path.basename(p)
+        )
 if not paths:
-    raise SystemExit("No results CSVs found.")
+    raise SystemExit(f"No results CSVs found in {OUT_DIR.resolve()} (or cwd).")
 
 
 def to_bool(series: pd.Series) -> pd.Series:
@@ -149,5 +176,9 @@ with pd.option_context("display.max_columns", None, "display.width", 200):
     print(comparison.to_string(index=False))
 
 if args.out:
-    comparison.to_csv(args.out, index=False)
-    print(f"\n✅ Saved comparison to {args.out}")
+    out_path = Path(args.out)
+    if not out_path.is_absolute() and len(out_path.parts) == 1:
+        out_path = OUT_DIR / out_path.name
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    comparison.to_csv(out_path, index=False)
+    print(f"\n✅ Saved comparison to {out_path}")

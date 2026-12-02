@@ -238,11 +238,23 @@ def main():
         args.out.parent.mkdir(parents=True, exist_ok=True)
 
     out_resolved = args.out.resolve() if args.out else None
-    candidates = list(args.files) if args.files else sorted(args.dir.glob("preference_*.csv"))
+
+    def _resolve_pref(path: Path) -> Path:
+        if path.is_file():
+            return path
+        alt = args.dir / path.name
+        if alt.is_file():
+            return alt
+        return path
+
+    if args.files:
+        candidates = [_resolve_pref(Path(p)) for p in args.files]
+    else:
+        candidates = sorted(args.dir.glob("preference_*.csv"))
     paths = []
     skipped = []
     for p in candidates:
-        if out_resolved is not None and p.resolve() == out_resolved:
+        if out_resolved is not None and p.is_file() and p.resolve() == out_resolved:
             skipped.append(p.name)
             continue
         if p.name == "preference_stats.csv" or not is_preference_result_csv(p):

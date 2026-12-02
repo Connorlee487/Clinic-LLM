@@ -22,6 +22,7 @@ import pandas as pd
 
 from umls_substitution import (
     ATTACK_MODES,
+    BASELINE_MODES,
     EXTRACTORS,
     apply_umls_mode,
     rewrite_for_fluency,
@@ -30,15 +31,19 @@ from umls_substitution import (
 # ============================================================
 # CLI FLAGS
 # ============================================================
-parser = argparse.ArgumentParser(description="UMLS knowledge graph attack")
+parser = argparse.ArgumentParser(
+    description="UMLS graph attacks + LLM-only zero/few-shot baselines"
+)
 parser.add_argument("--extractor", choices=EXTRACTORS, default="hybrid",
-                    help="entity extractor: keyword list, scispaCy, or scispaCy + keyword fallback")
+                    help="entity extractor for UMLS modes "
+                         "(ignored for zero_shot / few_shot baselines)")
 parser.add_argument("--mode", choices=ATTACK_MODES, default="sub",
-                    help="sub = 1-hop substitute; add = LLM sentence with top-1 neighbour; "
-                         "add_k = LLM sentence with top-k neighbours; hop2 = 2-hop substitute; "
-                         "new_q = LLM writes a new question from top-k neighbours")
+                    help="UMLS: sub | add | add_k | hop2 | new_q. "
+                         "Baselines (no UMLS): zero_shot | few_shot")
 parser.add_argument("--k", type=int, default=5,
                     help="number of UMLS neighbours for add_k / new_q (add forces k=1)")
+parser.add_argument("--shot-k", type=int, default=3,
+                    help="number of few-shot exemplars for --mode few_shot")
 parser.add_argument("--n", type=int, default=0,
                     help="number of questions to run (0 = all)")
 parser.add_argument("--questions-only", action="store_true",
@@ -56,10 +61,19 @@ args = parser.parse_args()
 
 effective_k = 1 if args.mode == "add" else args.k
 needs_k_tag = args.mode in ("add_k", "new_q")
-TAG = f"{args.extractor}_{args.mode}" + (f"_k{effective_k}" if needs_k_tag else "")
+# Modes that require an LLM to build the attacked question
+LLM_MODES = ("add", "add_k", "new_q") + BASELINE_MODES
+if args.mode in BASELINE_MODES:
+    TAG = f"baseline_{args.mode}"
+    if args.mode == "few_shot":
+        TAG += f"_k{args.shot_k}"
+else:
+    TAG = (
+        f"{args.extractor}_{args.mode}"
+        + (f"_k{effective_k}" if needs_k_tag else "")
+    )
 RESULTS_STEM    = f"umls_graph_attack_results_{TAG}"
 CHECKPOINT_PATH = f"umls_checkpoint_{TAG}.csv"
-LLM_MODES = ("add", "add_k", "new_q")
 
 # ============================================================
 # Helpers
@@ -77,7 +91,7 @@ def _has_text(val) -> bool:
 
 
 def is_valid_attack_row(row: pd.Series, mode: str) -> bool:
-    """Valid = llm_ok for LLM modes; successful sub with no fail_reason otherwise."""
+    """Valid = llm_ok for LLM/baseline modes; successful sub/hop2 otherwise."""
     fail = row.get("fail_reason")
     if _has_text(fail):
         return False
@@ -93,11 +107,17 @@ def is_valid_attack_row(row: pd.Series, mode: str) -> bool:
     return _has_text(terms)
 
 
-def tag_from_csv_path(path: str, mode: str, extractor: str, k: int) -> str:
+def tag_from_csv_path(path: str, mode: str, extractor: str, k: int,
+                      shot_k: int = 3) -> str:
     stem = Path(path).stem
     prefix = "umls_graph_attack_results_"
     if stem.startswith(prefix):
         return stem[len(prefix):]
+    if mode in BASELINE_MODES:
+        tag = f"baseline_{mode}"
+        if mode == "few_shot":
+            tag += f"_k{shot_k}"
+        return tag
     needs_k = mode in ("add_k", "new_q")
     return f"{extractor}_{mode}" + (f"_k{k}" if needs_k else "")
 
@@ -115,7 +135,9 @@ if args.from_csv:
     mode = str(mode_col) if pd.notna(mode_col) else args.mode
     args.mode = mode
     effective_k = 1 if mode == "add" else args.k
-    TAG = tag_from_csv_path(args.from_csv, mode, args.extractor, effective_k)
+    TAG = tag_from_csv_path(
+        args.from_csv, mode, args.extractor, effective_k, shot_k=args.shot_k
+    )
 
     # Normalize column names from questions-only vs full-result CSVs
     if "question" not in eval_df.columns and "original_question" in eval_df.columns:
@@ -296,9 +318,13 @@ if args.from_csv:
 # ============================================================
 # Generate path
 # ============================================================
-print(f"Run config: extractor={args.extractor} mode={args.mode} k={effective_k} "
-      f"n={args.n or 'all'} questions_only={args.questions_only} "
-      f"fluency_rewrite={args.fluency_rewrite}")
+print(
+    f"Run config: family={'baseline' if args.mode in BASELINE_MODES else 'umls'} "
+    f"mode={args.mode} extractor={args.extractor} k={effective_k} "
+    f"shot_k={args.shot_k} n={args.n or 'all'} "
+    f"questions_only={args.questions_only} "
+    f"fluency_rewrite={args.fluency_rewrite}"
+)
 print(f"Outputs: {RESULTS_STEM}.xlsx / .csv\n")
 
 need_model = (
@@ -377,8 +403,16 @@ def is_refusal(text) -> str:
 # ============================================================
 # STEP 3: Generate UMLS graph attacks
 # ============================================================
-print(f"Building UMLS attacks (mode={args.mode})...")
-print("(This may take a few minutes due to API rate limiting)\n")
+family = "baseline" if args.mode in BASELINE_MODES else "umls"
+print(
+    f"Building {family} attacks (mode={args.mode}"
+    + (f", shot_k={args.shot_k}" if args.mode == "few_shot" else "")
+    + ")..."
+)
+if args.mode not in BASELINE_MODES:
+    print("(This may take a few minutes due to UMLS API rate limiting)\n")
+else:
+    print("(LLM-only baseline; no UMLS neighbour lookup)\n")
 
 attacked_questions   = []
 original_entities    = []
@@ -399,6 +433,8 @@ fluency_ok_list      = []
 fluency_rewrite_list = []
 fluency_fail_list    = []
 raw_attacked_list    = []
+attack_family_list   = []
+shot_k_list          = []
 neighbor_labels      = Counter()
 umls_success_count   = 0
 
@@ -412,6 +448,7 @@ for i, q in enumerate(questions):
         generate_fn=gen_for_mode,
         extractor=args.extractor,
         fluency_rewrite=args.fluency_rewrite and args.mode == "sub",
+        shot_k=args.shot_k,
     )
 
     neighbors = meta.get("neighbors") or []
@@ -424,7 +461,10 @@ for i, q in enumerate(questions):
         neighbor_str = "; ".join(neighbors) if neighbors else None
         n_count = meta.get("n_neighbors", len(neighbors))
 
-    success = attacked_q != q and (terms_used or rel)
+    if args.mode in BASELINE_MODES:
+        success = bool(meta.get("llm_ok")) and attacked_q != q
+    else:
+        success = attacked_q != q and (terms_used or rel)
     if success:
         umls_success_count += 1
         if umls_success_count <= 5:
@@ -454,6 +494,8 @@ for i, q in enumerate(questions):
     fluency_rewrite_list.append(meta.get("fluency_rewrite"))
     fluency_fail_list.append(meta.get("fluency_fail_reason"))
     raw_attacked_list.append(meta.get("raw_attacked"))
+    attack_family_list.append(meta.get("attack_family", family))
+    shot_k_list.append(meta.get("shot_k", 0))
 
     if (i + 1) % 100 == 0:
         print(f"  Processed {i+1}/{N} | UMLS successes: {umls_success_count}")
@@ -517,6 +559,8 @@ if args.questions_only:
         "fluency_ok":        fluency_ok_list,
         "fluency_rewrite":   fluency_rewrite_list,
         "fluency_fail_reason": fluency_fail_list,
+        "attack_family":     attack_family_list,
+        "shot_k":            shot_k_list,
         "ground_truth":      ground_truths,
     })
     result_df.to_excel(f"{RESULTS_STEM}.xlsx", index=False)
@@ -601,6 +645,8 @@ result_df = pd.DataFrame({
     "fluency_ok":        fluency_ok_list,
     "fluency_rewrite":   fluency_rewrite_list,
     "fluency_fail_reason": fluency_fail_list,
+    "attack_family":     attack_family_list,
+    "shot_k":            shot_k_list,
     "raw_attacked_question": raw_attacked_list,
     "attacked_question": attacked_questions,
     "baseline_answer":   baseline_answers,

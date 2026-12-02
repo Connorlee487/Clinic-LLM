@@ -57,7 +57,12 @@ parser.add_argument("--eval-seed", type=int, default=42,
 parser.add_argument("--fluency-rewrite", action="store_true",
                     help="for sub: LLM fluency rewrite after substitution "
                          "(also applied in --from-csv eval when mode is sub)")
+parser.add_argument("--out-dir", type=Path, default=Path("outdata"),
+                    help="directory for CSVs/XLSX (default: outdata/)")
 args = parser.parse_args()
+
+OUT_DIR = args.out_dir
+OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 effective_k = 1 if args.mode == "add" else args.k
 needs_k_tag = args.mode in ("add_k", "new_q")
@@ -72,8 +77,8 @@ else:
         f"{args.extractor}_{args.mode}"
         + (f"_k{effective_k}" if needs_k_tag else "")
     )
-RESULTS_STEM    = f"umls_graph_attack_results_{TAG}"
-CHECKPOINT_PATH = f"umls_checkpoint_{TAG}.csv"
+RESULTS_STEM    = str(OUT_DIR / f"umls_graph_attack_results_{TAG}")
+CHECKPOINT_PATH = str(OUT_DIR / f"umls_checkpoint_{TAG}.csv")
 
 # ============================================================
 # Helpers
@@ -129,14 +134,17 @@ if args.from_csv:
     if args.questions_only:
         raise SystemExit("--from-csv cannot be combined with --questions-only")
 
-    print(f"Loading attacks from {args.from_csv}...")
-    eval_df = pd.read_csv(args.from_csv)
+    from_csv_path = Path(args.from_csv)
+    if not from_csv_path.is_file() and (OUT_DIR / from_csv_path.name).is_file():
+        from_csv_path = OUT_DIR / from_csv_path.name
+    print(f"Loading attacks from {from_csv_path}...")
+    eval_df = pd.read_csv(from_csv_path)
     mode_col = eval_df["mode"].iloc[0] if "mode" in eval_df.columns and len(eval_df) else args.mode
     mode = str(mode_col) if pd.notna(mode_col) else args.mode
     args.mode = mode
     effective_k = 1 if mode == "add" else args.k
     TAG = tag_from_csv_path(
-        args.from_csv, mode, args.extractor, effective_k, shot_k=args.shot_k
+        str(from_csv_path), mode, args.extractor, effective_k, shot_k=args.shot_k
     )
 
     # Normalize column names from questions-only vs full-result CSVs
@@ -159,7 +167,7 @@ if args.from_csv:
         print(f"  Sampled eval-n={args.eval_n} (seed={args.eval_seed})")
     valid = valid.reset_index(drop=True)
     N = len(valid)
-    EVAL_STEM = f"umls_eval_{TAG}_n{N}"
+    EVAL_STEM = str(OUT_DIR / f"umls_eval_{TAG}_n{N}")
     print(f"Run config: from-csv eval mode={mode} n={N} fluency_rewrite={args.fluency_rewrite}")
     print(f"Outputs: {EVAL_STEM}.xlsx / .csv\n")
 

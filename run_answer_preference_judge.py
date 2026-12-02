@@ -7,15 +7,17 @@
 #
 # Usage:
 #   python run_answer_preference_judge.py \
-#     --csv umls_graph_attack_results_hybrid_add_k_k5.csv \
+#     --csv outdata/umls_eval_hybrid_add_k_k5_n50.csv \
 #     --judge medgemma --n 50
 #
 #   python run_answer_preference_judge.py \
-#     --csv umls_eval_hybrid_new_q_k5_n50.csv \
-#     --judge qwen --out preference_qwen.csv
+#     --csv outdata/umls_eval_hybrid_new_q_k5_n50.csv \
+#     --judge qwen
 #
 #   # prompts only, no GPU:
-#   python run_answer_preference_judge.py --csv ... --dry-run --n 5
+#   python run_answer_preference_judge.py --csv outdata/... --dry-run --n 5
+#
+# Default writes to outdata/ (override with --out-dir / --out).
 # ============================================================
 
 from __future__ import annotations
@@ -191,16 +193,24 @@ def main():
     ap.add_argument("--n", type=int, default=0, help="0 = all rows")
     ap.add_argument("--seed", type=int, default=0,
                     help="RNG seed for A/B blinding")
-    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=Path("outdata"),
+                    help="directory for preference CSVs (default: outdata/)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="optional explicit output path (overrides --out-dir)")
     ap.add_argument("--dry-run", action="store_true",
                     help="Write prompts only; do not load a model")
     args = ap.parse_args()
 
-    rows = load_rows(args.csv, args.n)
+    csv_path = args.csv
+    if not csv_path.is_file() and (args.out_dir / csv_path.name).is_file():
+        csv_path = args.out_dir / csv_path.name
+    rows = load_rows(csv_path, args.n)
     rng = random.Random(args.seed)
-    out_path = args.out or Path(
-        f"preference_{args.judge}_{args.csv.stem}.csv"
-    )
+    if args.out:
+        out_path = args.out
+    else:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = args.out_dir / f"preference_{args.judge}_{csv_path.stem}.csv"
 
     generate = None if args.dry_run else load_judge(args.judge)
 

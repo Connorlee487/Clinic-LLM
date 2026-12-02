@@ -5,8 +5,8 @@
 #
 # Usage:
 #   python summarize_preference_judge.py
-#   python summarize_preference_judge.py preference_*.csv
-#   python summarize_preference_judge.py --dir . --out preference_stats.csv
+#   python summarize_preference_judge.py outdata/preference_*.csv
+#   python summarize_preference_judge.py --dir outdata --out outdata/preference_stats.csv
 # ============================================================
 
 from __future__ import annotations
@@ -220,16 +220,22 @@ def main():
     ap.add_argument(
         "--dir",
         type=Path,
-        default=Path("."),
-        help="Directory to glob preference_*.csv when no files given",
+        default=Path("outdata"),
+        help="Directory to glob preference_*.csv when no files given (default: outdata/)",
     )
     ap.add_argument(
         "--out",
         type=Path,
         default=None,
-        help="Optional CSV of per-file summary stats",
+        help="Optional CSV of per-file summary stats (default: <dir>/preference_stats.csv)",
     )
     args = ap.parse_args()
+
+    if args.out is None:
+        args.out = args.dir / "preference_stats.csv"
+    args.dir.mkdir(parents=True, exist_ok=True)
+    if args.out.parent:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
 
     out_resolved = args.out.resolve() if args.out else None
     candidates = list(args.files) if args.files else sorted(args.dir.glob("preference_*.csv"))

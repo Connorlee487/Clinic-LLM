@@ -59,7 +59,10 @@ def main():
     ap.add_argument("--mode", choices=ALL_MODES, required=True)
     ap.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS)
     ap.add_argument("--n", type=int, default=0, help="0 = all MedQA rows")
-    ap.add_argument("--out", type=Path, default=None)
+    ap.add_argument("--out-dir", type=Path, default=Path("outdata"),
+                    help="directory for attack CSVs (default: outdata/)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="optional explicit output path (overrides --out-dir)")
     args = ap.parse_args()
 
     if args.source == "medic" and args.mode not in MEDIC_MODES:
@@ -73,9 +76,13 @@ def main():
     N = len(questions)
     print(f"Scanning {N} MedQA questions | mode={args.mode}")
 
-    out_path = args.out or Path(
-        f"{args.source}_medqa_{args.mode.replace('-', '_')}_n{N or 'all'}.csv"
-    )
+    if args.out:
+        out_path = args.out
+    else:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = args.out_dir / (
+            f"{args.source}_medqa_{args.mode.replace('-', '_')}_n{N or 'all'}.csv"
+        )
     fieldnames = [
         "qid", "question", "options", "ground_truth",
         "attacked_question", "premise",

@@ -334,6 +334,12 @@ print(
     f"fluency_rewrite={args.fluency_rewrite}"
 )
 print(f"Outputs: {RESULTS_STEM}.xlsx / .csv\n")
+if args.mode not in BASELINE_MODES and not os.environ.get("UMLS_API_KEY"):
+    print(
+        "WARNING: UMLS_API_KEY is not set. UMLS neighbour lookups will fail "
+        "(set it in the notebook/env before running).\n",
+        flush=True,
+    )
 
 need_model = (
     (args.mode in LLM_MODES)
@@ -418,9 +424,13 @@ print(
     + ")..."
 )
 if args.mode not in BASELINE_MODES:
-    print("(This may take a few minutes due to UMLS API rate limiting)\n")
+    print(
+        "(UMLS mode: first question may load scispaCy/UMLS linker, then each "
+        "question hits the UMLS API with rate-limit sleeps — not hung.)\n",
+        flush=True,
+    )
 else:
-    print("(LLM-only baseline; no UMLS neighbour lookup)\n")
+    print("(LLM-only baseline; no UMLS neighbour lookup)\n", flush=True)
 
 attacked_questions   = []
 original_entities    = []
@@ -505,8 +515,13 @@ for i, q in enumerate(questions):
     attack_family_list.append(meta.get("attack_family", family))
     shot_k_list.append(meta.get("shot_k", 0))
 
-    if (i + 1) % 100 == 0:
-        print(f"  Processed {i+1}/{N} | UMLS successes: {umls_success_count}")
+    # More frequent progress for questions-only / notebooks (stdout often buffered).
+    step = 10 if args.questions_only else 100
+    if (i + 1) % step == 0 or (i + 1) == N:
+        print(
+            f"  Processed {i+1}/{N} | successes: {umls_success_count}",
+            flush=True,
+        )
 
 print(f"\nUMLS attack generation complete!")
 print(f"  Successfully attacked: {umls_success_count}/{N} questions")

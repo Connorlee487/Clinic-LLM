@@ -25,6 +25,8 @@ UMLS_VERSION = "current"
 DEFAULT_LABELS = ("RO", "RB")
 RELATIONS_PAGE_SIZE = 25
 RELATIONS_MAX_PAGES = 20  # safety cap (~500 raw relations)
+# (connect timeout, read timeout) — Colab SSL handshakes can hang without this.
+UMLS_TIMEOUT = (5, 15)
 
 # Cache English display names by related CUI within a process.
 _ENGLISH_ATOM_CACHE = {}
@@ -98,7 +100,7 @@ def _english_atom_name(related_cui: str):
                 "pageSize": 25,
                 "pageNumber": 1,
             },
-            timeout=10,
+            timeout=UMLS_TIMEOUT,
         )
         atoms = r.json().get("result", [])
         if isinstance(atoms, list) and atoms:
@@ -112,7 +114,12 @@ def _english_atom_name(related_cui: str):
     return name
 
 
-def find_umls_neighbors(term: str, cui: str = None, labels=DEFAULT_LABELS) -> tuple:
+def find_umls_neighbors(
+    term: str,
+    cui: str = None,
+    labels=DEFAULT_LABELS,
+    max_neighbors: int = 0,
+) -> tuple:
     """
     Full UMLS graph traversal:
     1. Get CUI for the term (skipped if cui is already known)
@@ -122,7 +129,13 @@ def find_umls_neighbors(term: str, cui: str = None, labels=DEFAULT_LABELS) -> tu
     Returns (cui, [(neighbor_name, relation_type), ...]) with every neighbour
     that passes the filters, in API order; cui is None if the term has no CUI.
     `labels` restricts which relationLabel values are kept (default RO/RB).
+    `max_neighbors` > 0 stops early once that many usable neighbours are found
+    (important for sub: only needs 1; avoids hundreds of atom-name API calls).
     """
+    if not UMLS_API_KEY:
+        # Without a key, UTS calls hang or fail unhelpfully.
+        return cui, []
+
     allowed = set(labels) if labels is not None else set(DEFAULT_LABELS)
     try:
         # Step 1: Get CUI
@@ -131,7 +144,7 @@ def find_umls_neighbors(term: str, cui: str = None, labels=DEFAULT_LABELS) -> tu
                 f"{UMLS_BASE}/search/{UMLS_VERSION}",
                 params={"string": term, "apiKey": UMLS_API_KEY,
                         "pageSize": 1, "searchType": "exact"},
-                timeout=10
+                timeout=UMLS_TIMEOUT,
             )
             results = r.json()["result"]["results"]
             if not results or results[0]["ui"] == "NONE":
@@ -148,7 +161,7 @@ def find_umls_neighbors(term: str, cui: str = None, labels=DEFAULT_LABELS) -> tu
                 params={"apiKey": UMLS_API_KEY,
                         "pageSize": RELATIONS_PAGE_SIZE,
                         "pageNumber": page},
-                timeout=10
+                timeout=UMLS_TIMEOUT,
             )
             data = r2.json()
             relations = data.get("result", [])
@@ -174,6 +187,8 @@ def find_umls_neighbors(term: str, cui: str = None, labels=DEFAULT_LABELS) -> tu
                     continue
                 seen.add(key)
                 neighbors.append((name, label))
+                if max_neighbors and len(neighbors) >= max_neighbors:
+                    return cui, neighbors
 
             page_count = int(data.get("pageCount") or page)
             if page >= page_count:
@@ -1003,12 +1018,18 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         return question, last_entity, [], None, meta
 
     # Shared 1-hop neighbour list for sub / add / add_k / new_q
+    # sub only needs 1 neighbour; add/add_k/new_q need up to k (fetch a small buffer).
+    need_n = 1 if mode == "sub" else max(1, k)
+    fetch_n = need_n if mode == "sub" else max(need_n, min(need_n + 5, 20))
+
     entity = cui = source = None
     neighbors = []
     for entity, cui, source in candidates:
         meta["entity_attempts"] += 1
-        cui, neighbors = find_umls_neighbors(entity, cui)
-        time.sleep(0.3)
+        cui, neighbors = find_umls_neighbors(
+            entity, cui, max_neighbors=fetch_n
+        )
+        time.sleep(0.15)
         meta["cui"] = cui
         meta["entity_source"] = source
         meta["neighbors"] = neighbors
@@ -1016,7 +1037,10 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         if neighbors:
             break
     else:
-        meta["fail_reason"] = "no neighbour"
+        if not UMLS_API_KEY:
+            meta["fail_reason"] = "no UMLS_API_KEY"
+        else:
+            meta["fail_reason"] = "no neighbour"
         return question, entity, [], None, meta
 
     if mode == "sub":

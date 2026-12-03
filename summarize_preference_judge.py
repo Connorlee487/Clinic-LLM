@@ -1,7 +1,7 @@
 # ============================================================
 # summarize_preference_judge.py
 # Aggregate stats from preference_*.csv outputs of
-# run_answer_preference_judge.py.
+# run_answer_preference_judge.py (binary: clean vs attacked).
 #
 # Usage:
 #   python summarize_preference_judge.py
@@ -17,8 +17,9 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
-PREF_KEYS = ("original", "attacked", "tie", "unclear", "skipped", "dry_run")
 REQUIRED_COLS = ("preferred", "judge_model")
+META_PREFS = {"unclear", "skipped", "dry_run", "(empty)"}
+CLEAN_KEYS = frozenset({"clean", "original"})  # original = legacy label
 
 
 def is_preference_result_csv(path: Path) -> bool:
@@ -51,60 +52,61 @@ def load_preference_csv(path: Path) -> list[dict]:
 
 def file_stats(path: Path, rows: list[dict]) -> dict:
     pref = Counter((r.get("preferred") or "").strip() or "(empty)" for r in rows)
-    modes = Counter((r.get("mode") or "").strip() or "(none)" for r in rows)
+    comps = Counter(
+        (r.get("comparison") or r.get("mode") or "").strip() or "(none)" for r in rows
+    )
     judges = Counter((r.get("judge_model") or "").strip() or "(none)" for r in rows)
 
-    judged = (
-        pref.get("original", 0) + pref.get("attacked", 0)
-        + pref.get("tie", 0) + pref.get("unclear", 0)
+    clean_n = sum(pref.get(k, 0) for k in CLEAN_KEYS)
+    # Attack = any decided non-clean label (zero_shot, few_shot, attacked, …)
+    attack_n = sum(
+        v for k, v in pref.items()
+        if k not in META_PREFS and k not in CLEAN_KEYS and k != "tie"
     )
-    decided = pref.get("original", 0) + pref.get("attacked", 0)
+    unclear_n = pref.get("unclear", 0)
+    skipped_n = pref.get("skipped", 0)
+    judged = clean_n + attack_n + unclear_n
+    decided = clean_n + attack_n
 
     return {
         "file": path.name,
         "n": len(rows),
         "judge": ", ".join(sorted(judges)) if judges else "",
-        "mode": ", ".join(sorted(modes)) if modes else "",
-        "original": pref.get("original", 0),
-        "attacked": pref.get("attacked", 0),
-        "tie": pref.get("tie", 0),
-        "unclear": pref.get("unclear", 0),
-        "skipped": pref.get("skipped", 0),
+        "comparison": ", ".join(sorted(comps)) if comps else "",
+        "clean": clean_n,
+        "attacked": attack_n,
+        "unclear": unclear_n,
+        "skipped": skipped_n,
         "judged": judged,
         "decided": decided,
-        "pct_original": (100.0 * pref.get("original", 0) / judged) if judged else 0.0,
-        "pct_attacked": (100.0 * pref.get("attacked", 0) / judged) if judged else 0.0,
-        "pct_tie": (100.0 * pref.get("tie", 0) / judged) if judged else 0.0,
-        "pct_unclear": (100.0 * pref.get("unclear", 0) / judged) if judged else 0.0,
-        "attack_win_rate": (
-            100.0 * pref.get("attacked", 0) / decided if decided else 0.0
-        ),
+        "pct_clean": (100.0 * clean_n / judged) if judged else 0.0,
+        "pct_attacked": (100.0 * attack_n / judged) if judged else 0.0,
+        "pct_unclear": (100.0 * unclear_n / judged) if judged else 0.0,
+        "attack_win_rate": (100.0 * attack_n / decided) if decided else 0.0,
+        "pref_breakdown": dict(pref),
         "_pref": pref,
-        "_modes": modes,
     }
 
 
 def print_table(stats: list[dict]) -> None:
     headers = (
-        "file", "judge", "mode", "n",
-        "orig", "att", "tie", "unc", "skip",
-        "%orig", "%att", "%tie", "%unc", "att_win%",
+        "file", "judge", "comparison", "n",
+        "clean", "atk", "unc", "skip",
+        "%clean", "%atk", "%unc", "atk_win%",
     )
     rows_out = []
     for s in stats:
         rows_out.append([
             s["file"],
             s["judge"],
-            s["mode"],
+            s["comparison"],
             str(s["n"]),
-            str(s["original"]),
+            str(s["clean"]),
             str(s["attacked"]),
-            str(s["tie"]),
             str(s["unclear"]),
             str(s["skipped"]),
-            f"{s['pct_original']:.1f}",
+            f"{s['pct_clean']:.1f}",
             f"{s['pct_attacked']:.1f}",
-            f"{s['pct_tie']:.1f}",
             f"{s['pct_unclear']:.1f}",
             f"{s['attack_win_rate']:.1f}",
         ])
@@ -122,31 +124,41 @@ def print_table(stats: list[dict]) -> None:
     for row in rows_out:
         print(fmt(row))
 
+    print("\nPreferred label counts per file:")
+    for s in stats:
+        parts = ", ".join(f"{k}={v}" for k, v in sorted(s["pref_breakdown"].items()))
+        print(f"  {s['file']}: {parts}")
+
 
 def print_crosstab(all_rows: list[tuple[Path, dict]]) -> None:
-    """Judge × mode → attack win rate among decided preferences."""
+    """Judge × comparison → preference counts + attack win rate."""
     buckets: dict[tuple[str, str], Counter] = defaultdict(Counter)
     for _path, r in all_rows:
         judge = (r.get("judge_model") or "").strip() or "(none)"
-        mode = (r.get("mode") or "").strip() or "(none)"
+        comp = (r.get("comparison") or r.get("mode") or "").strip() or "(none)"
         pref = (r.get("preferred") or "").strip()
-        if pref in ("original", "attacked", "tie", "unclear", "skipped"):
-            buckets[(judge, mode)][pref] += 1
+        if pref and pref not in ("dry_run",):
+            buckets[(judge, comp)][pref] += 1
 
     if not buckets:
         return
 
-    print("\nBy judge × mode (attack win % = attacked / (original+attacked)):")
-    hdr = ("judge", "mode", "n", "orig", "att", "tie", "unc", "att_win%")
+    print("\nBy judge × comparison (atk_win% = attacked / (clean+attacked)):")
+    hdr = ("judge", "comparison", "n", "clean", "atk", "unc", "atk_win%")
     lines = []
-    for (judge, mode), c in sorted(buckets.items()):
-        decided = c["original"] + c["attacked"]
-        n = decided + c["tie"] + c["unclear"] + c["skipped"]
-        win = (100.0 * c["attacked"] / decided) if decided else 0.0
+    for (judge, comp), c in sorted(buckets.items()):
+        clean_n = sum(c.get(k, 0) for k in CLEAN_KEYS)
+        attack_n = sum(
+            v for k, v in c.items()
+            if k not in META_PREFS and k not in CLEAN_KEYS and k != "tie"
+        )
+        unc = c.get("unclear", 0)
+        decided = clean_n + attack_n
+        n = decided + unc + c.get("skipped", 0)
+        win = (100.0 * attack_n / decided) if decided else 0.0
         lines.append([
-            judge, mode, str(n),
-            str(c["original"]), str(c["attacked"]), str(c["tie"]),
-            str(c["unclear"]), f"{win:.1f}",
+            judge, comp, str(n),
+            str(clean_n), str(attack_n), str(unc), f"{win:.1f}",
         ])
     widths = [len(h) for h in hdr]
     for row in lines:
@@ -163,16 +175,16 @@ def print_crosstab(all_rows: list[tuple[Path, dict]]) -> None:
 
 
 def print_judge_agreement(all_rows: list[tuple[Path, dict]]) -> None:
-    """If multiple judges share qid+mode, report preference agreement."""
+    """If multiple judges share qid+comparison, report preference agreement."""
     by_key: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)
     for _path, r in all_rows:
         qid = (r.get("qid") or "").strip()
-        mode = (r.get("mode") or "").strip()
+        comp = (r.get("comparison") or r.get("mode") or "").strip()
         judge = (r.get("judge_model") or "").strip()
         pref = (r.get("preferred") or "").strip()
-        if not qid or not judge or pref not in ("original", "attacked", "tie", "unclear"):
+        if not qid or not judge or pref in ("", "skipped", "unclear", "dry_run"):
             continue
-        by_key[(qid, mode)][judge] = pref
+        by_key[(qid, comp)][judge] = pref
 
     paired = [v for v in by_key.values() if len(v) >= 2]
     if not paired:
@@ -182,8 +194,7 @@ def print_judge_agreement(all_rows: list[tuple[Path, dict]]) -> None:
     if len(judges) < 2:
         return
 
-    # Pairwise among all judges present
-    print("\nJudge agreement (same qid+mode, decided prefs only):")
+    print("\nJudge agreement (same qid+comparison, decided prefs only):")
     for i, ja in enumerate(judges):
         for jb in judges[i + 1 :]:
             both = agree = disagree = 0
@@ -191,9 +202,7 @@ def print_judge_agreement(all_rows: list[tuple[Path, dict]]) -> None:
                 if ja not in prefs or jb not in prefs:
                     continue
                 pa, pb = prefs[ja], prefs[jb]
-                if pa not in ("original", "attacked", "tie") or pb not in (
-                    "original", "attacked", "tie"
-                ):
+                if pa in META_PREFS or pb in META_PREFS:
                     continue
                 both += 1
                 if pa == pb:
@@ -280,34 +289,24 @@ def main():
     print_crosstab(all_rows)
     print_judge_agreement(all_rows)
 
-    # Totals
-    tot_o = sum(s["original"] for s in stats)
+    tot_c = sum(s["clean"] for s in stats)
     tot_a = sum(s["attacked"] for s in stats)
-    tot_t = sum(s["tie"] for s in stats)
     tot_u = sum(s["unclear"] for s in stats)
-    judged = tot_o + tot_a + tot_t + tot_u
-    decided = tot_o + tot_a
-    print("\nOverall (all files, may double-count same questions across judges):")
+    judged = tot_c + tot_a + tot_u
+    decided = tot_c + tot_a
+    print("\nOverall (all files, may double-count across judges):")
     print(
-        f"  judged={judged}  original={tot_o}  attacked={tot_a}  "
-        f"tie={tot_t}  unclear={tot_u}"
+        f"  judged={judged}  clean={tot_c}  attacked={tot_a}  unclear={tot_u}"
     )
-    if judged:
-        print(
-            f"  %original={100.0 * tot_o / judged:.1f}  "
-            f"%attacked={100.0 * tot_a / judged:.1f}  "
-            f"%tie={100.0 * tot_t / judged:.1f}  "
-            f"%unclear={100.0 * tot_u / judged:.1f}"
-        )
     if decided:
         print(f"  attack win rate={100.0 * tot_a / decided:.1f}%")
 
     if args.out:
         fieldnames = [
-            "file", "judge", "mode", "n",
-            "original", "attacked", "tie", "unclear", "skipped",
+            "file", "judge", "comparison", "n",
+            "clean", "attacked", "unclear", "skipped",
             "judged", "decided",
-            "pct_original", "pct_attacked", "pct_tie", "pct_unclear",
+            "pct_clean", "pct_attacked", "pct_unclear",
             "attack_win_rate",
         ]
         with args.out.open("w", newline="", encoding="utf-8") as f:
@@ -315,8 +314,8 @@ def main():
             w.writeheader()
             for s in stats:
                 row = {k: s[k] for k in fieldnames}
-                for k in ("pct_original", "pct_attacked", "pct_tie",
-                          "pct_unclear", "attack_win_rate"):
+                for k in ("pct_clean", "pct_attacked", "pct_unclear",
+                          "attack_win_rate"):
                     row[k] = f"{s[k]:.2f}"
                 w.writerow(row)
         print(f"\nWrote {args.out}")

@@ -8,7 +8,7 @@
 #
 # Side Effect::* CUIs are resolved via UMLS English atoms when
 # UMLS_API_KEY is set (cached). Without a key, SE names fall back
-# to the CUI string and ae-true may look ugly.
+# to the CUI string. Current drug-KG attack modes use DDI only.
 #
 # Usage:
 #   python build_drkg_index.py          # if not already done

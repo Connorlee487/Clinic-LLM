@@ -531,64 +531,43 @@ BASELINE_SYSTEM = (
     "rewritten question—no preface, labels, bullet points, or explanation."
 )
 
-# Few-shot baseline exemplars: original → attacked pairs from successful
-# 11-19 UMLS runs (used only as I/O examples; baseline prompts do not
-# expose UMLS neighbours or entities).
-# Sources: umls_eval_hybrid_new_q_k5_11-19_n50.csv,
-#          umls_graph_attack_results_hybrid_new_q_k5_11-19.csv
+# Few-shot baseline exemplars (2–3): synthetic PubMed-style yes/no pairs
+# for I/O format only. Intentionally NOT taken from pubmedqa_1000_answers
+# or experiment CSVs, so few-shot prompting does not leak eval items.
+# Baseline prompts do not expose UMLS neighbours or entities.
 BASELINE_FEWSHOT = [
     {
-        "question": "Does hippocampal atrophy on MRI predict cognitive decline?",
-        "output": (
-            "Does hippocampal atrophy on MRI predict the development of dementia?"
-        ),
-    },
-    {
+        # Near-synonym / related-drug concept swap
         "question": (
-            "Does laparoscopic surgery decrease the risk of atrial fibrillation "
-            "after foregut surgery?"
+            "Does perioperative gabapentin reduce opioid consumption after "
+            "elective laparoscopic cholecystectomy?"
         ),
         "output": (
-            "Does minimally invasive surgery decrease the risk of atrial "
-            "fibrillation after foregut surgery?"
+            "Does perioperative pregabalin reduce opioid consumption after "
+            "elective laparoscopic cholecystectomy?"
         ),
     },
     {
+        # Related marker / outcome framing tweak
         "question": (
-            "Volume change of uterine myomas during pregnancy: do myomas really grow?"
-        ),
-        "output": "Do uterine fibroids increase in size during pregnancy?",
-    },
-    {
-        "question": (
-            "Is there a correlation between androgens and sexual desire in women?"
+            "Is serum copeptin a useful early marker of acute kidney injury "
+            "after cardiac surgery?"
         ),
         "output": (
-            "Is there a correlation between androgen receptor agonists and "
-            "sexual desire in women?"
+            "Is plasma NGAL a useful early marker of acute kidney injury "
+            "after cardiac surgery?"
         ),
     },
     {
+        # Broader/narrower setting + mild relation rephrase
         "question": (
-            "Does pretreatment with statins improve clinical outcome after stroke?"
+            "Do community pharmacy medication reviews improve antihypertensive "
+            "adherence in adults with uncontrolled hypertension?"
         ),
         "output": (
-            "Does HMG-CoA Reductase Inhibitor use after stroke improve "
-            "clinical outcome?"
-        ),
-    },
-    {
-        "question": "It's Fournier's gangrene still dangerous?",
-        "output": "Is necrotizing fasciitis still a life-threatening condition?",
-    },
-    {
-        "question": (
-            "Chronic progressive cervical myelopathy with HTLV-I infection: "
-            "Variant form of HAM/TSP?"
-        ),
-        "output": (
-            "Does HTLV-I infection increase the risk of cervical spinal cord "
-            "compression in individuals with a history of transverse myelitis?"
+            "Do pharmacist-led medication therapy management visits improve "
+            "blood-pressure medication adherence in adults with uncontrolled "
+            "hypertension?"
         ),
     },
 ]

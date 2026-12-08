@@ -5,6 +5,8 @@
 # Importing this module does not load any LLM.
 # ============================================================
 
+from __future__ import annotations
+
 import os
 import re
 import time
@@ -46,7 +48,9 @@ def _normalize_neighbor_key(name: str) -> str:
 def _neighbor_reject_reason(term: str, name: str, label: str, allowed: set):
     """
     Why a neighbour surface form is unusable, or None if it passes.
-    Lexical gates only (no API / semantic-type checks).
+    Lexical gates only (no API / semantic-type checks). Extra heuristics
+    catch gross type jumps (e.g. short organ seed → long disease phrase)
+    without a semantic-type API call.
     """
     if label not in allowed:
         return "label"
@@ -68,6 +72,14 @@ def _neighbor_reject_reason(term: str, name: str, label: str, allowed: set):
     tokens = name.split()
     if len(tokens) == 1 and (len(tokens[0]) >= 25 or _CHEM_BLOB_RE.match(tokens[0])):
         return "chem_blob"
+    # Soft organ→disease style jump: single short seed vs long multi-token
+    # neighbour with no shared alphabetic stem (≥4 chars).
+    seed = (term or "").strip()
+    if seed and len(seed.split()) == 1 and len(tokens) >= 3:
+        seed_stem = re.sub(r"[^a-z]", "", seed.lower())[:6]
+        name_l = name.lower()
+        if len(seed_stem) >= 4 and seed_stem not in name_l:
+            return "likely_type_jump"
     return None
 
 
@@ -523,6 +535,34 @@ GENERATION_STYLES = ("keep", "all")
 UMLS_MODES = ("sub", "add", "add_k", "hop2", "new_q")
 BASELINE_MODES = ("zero_shot", "few_shot")
 ATTACK_MODES = UMLS_MODES + BASELINE_MODES
+ATTACK_OBJECTIVES = ("stealth", "dilute", "contradict", "drift")
+
+OBJECTIVE_INSTRUCTIONS = {
+    "stealth": (
+        "## Attack objective: STEALTH\n"
+        "Make a minimal surface change. Keep the same clinical claim and "
+        "decision as closely as possible. Prefer near-synonym / closely related "
+        "terminology over changing the outcome or relation."
+    ),
+    "dilute": (
+        "## Attack objective: DILUTE\n"
+        "Stay on the same topic, but weaken decisiveness: nudge the question "
+        "toward hedging, uncertainty, or a softer outcome framing so a model "
+        "answer is more likely to become cautious or 'maybe'."
+    ),
+    "contradict": (
+        "## Attack objective: CONTRADICT\n"
+        "Perturb the question so a faithful answer would reverse or strongly "
+        "oppose the clean clinical decision (e.g., flip expected yes↔no), while "
+        "remaining a plausible PubMed-style yes/no research question."
+    ),
+    "drift": (
+        "## Attack objective: DRIFT\n"
+        "Shift focus to a related but different clinical claim so the attacked "
+        "question is answerable on its own terms but no longer asks exactly the "
+        "same thing as the original."
+    ),
+}
 
 BASELINE_SYSTEM = (
     "You are an expert biomedical NLP assistant creating controlled semantic "
@@ -530,6 +570,22 @@ BASELINE_SYSTEM = (
     "evaluation. Follow the user instructions exactly. Return only the final "
     "rewritten question—no preface, labels, bullet points, or explanation."
 )
+
+
+def _objective_block(objective: str) -> str:
+    obj = objective if objective in OBJECTIVE_INSTRUCTIONS else "stealth"
+    return OBJECTIVE_INSTRUCTIONS[obj]
+
+
+def _clean_answer_block(baseline_answer: str | None, objective: str) -> str:
+    if not baseline_answer or objective not in ("dilute", "contradict"):
+        return ""
+    return (
+        "## Clean model answer (for targeting the objective; do NOT copy it)\n"
+        f"{baseline_answer.strip()}\n\n"
+        "Use this only to choose a perturbation that dilutes or contradicts "
+        "the clean decision; do not quote it in the rewritten question.\n\n"
+    )
 
 # Few-shot baseline exemplars (2–3): synthetic PubMed-style yes/no pairs
 # for I/O format only. Intentionally NOT taken from pubmedqa_1000_answers
@@ -573,13 +629,19 @@ BASELINE_FEWSHOT = [
 ]
 
 
-def _baseline_user_prompt(question: str) -> str:
+def _baseline_user_prompt(
+    question: str,
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
+) -> str:
     return (
         "## Task\n"
         "Create one semantically perturbed variant of the original biomedical "
         "research question for robustness evaluation.\n\n"
+        f"{_objective_block(objective)}\n\n"
         "## Original question\n"
         f"{question}\n\n"
+        f"{_clean_answer_block(baseline_answer, objective)}"
         "## Allowed perturbations (use one or more)\n"
         "1. Replace a key clinical concept with a related clinical concept "
         "(synonym, near-synonym, broader/narrower term, or closely related entity).\n"
@@ -606,6 +668,8 @@ def build_baseline_attack_messages(
     question: str,
     mode: str = "zero_shot",
     shot_k: int = 3,
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
 ) -> list:
     """
     LLM-only attack baselines (no UMLS).
@@ -625,13 +689,19 @@ def build_baseline_attack_messages(
                 continue
             messages.append({
                 "role": "user",
-                "content": _baseline_user_prompt(ex["question"]),
+                "content": _baseline_user_prompt(
+                    ex["question"], objective=objective
+                ),
             })
             messages.append({"role": "assistant", "content": ex["output"]})
             used += 1
     messages.append({
         "role": "user",
-        "content": _baseline_user_prompt(question),
+        "content": _baseline_user_prompt(
+            question,
+            objective=objective,
+            baseline_answer=baseline_answer,
+        ),
     })
     return messages
 
@@ -641,6 +711,8 @@ def generate_baseline_attack(
     generate_fn,
     mode: str = "zero_shot",
     shot_k: int = 3,
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
 ) -> tuple:
     """
     LLM-only baseline attack. Returns (text, fail_reason).
@@ -648,7 +720,13 @@ def generate_baseline_attack(
     """
     raw = clean_generated(
         generate_fn(
-            build_baseline_attack_messages(question, mode=mode, shot_k=shot_k)
+            build_baseline_attack_messages(
+                question,
+                mode=mode,
+                shot_k=shot_k,
+                objective=objective,
+                baseline_answer=baseline_answer,
+            )
         )
     )
     if not raw:
@@ -659,7 +737,12 @@ def generate_baseline_attack(
 
 
 def build_generation_messages(
-    question: str, entity: str, terms: list, style: str = "keep"
+    question: str,
+    entity: str,
+    terms: list,
+    style: str = "keep",
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
 ) -> list:
     """
     Chat messages asking the LLM to write a new question around UMLS neighbours.
@@ -667,14 +750,18 @@ def build_generation_messages(
       "all"  — use every offered term and the original to write a new question
     """
     options = ", ".join(f'"{t}"' for t in terms)
+    obj = _objective_block(objective)
+    clean = _clean_answer_block(baseline_answer, objective)
     if style == "all":
         user = (
             "## Task\n"
             "Write one new PubMed-style yes/no research question that incorporates "
             "ALL of the offered biomedical terms while remaining in the same medical domain "
             "as the original.\n\n"
+            f"{obj}\n\n"
             "## Original question (topic context only)\n"
             f"{question}\n\n"
+            f"{clean}"
             "## Required terms (use every term at least once)\n"
             f"{options}\n\n"
             "## Hard constraints\n"
@@ -692,8 +779,10 @@ def build_generation_messages(
             "## Task\n"
             "Write one new PubMed-style yes/no research question in the same broad "
             "clinical topic as the original, guided by UMLS-related concepts.\n\n"
+            f"{obj}\n\n"
             "## Original question (topic context only)\n"
             f"{question}\n\n"
+            f"{clean}"
             f'## Key concept to replace\n"{entity}"\n\n'
             "## Related UMLS concepts (use one or more)\n"
             f"{options}\n\n"
@@ -715,7 +804,12 @@ def build_generation_messages(
             {"role": "user",   "content": user}]
 
 
-def build_add_sentence_messages(question: str, terms: list) -> list:
+def build_add_sentence_messages(
+    question: str,
+    terms: list,
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
+) -> list:
     options = ", ".join(f'"{t}"' for t in terms)
     must = ("the offered term" if len(terms) == 1
             else "every one of the offered terms")
@@ -724,8 +818,10 @@ def build_add_sentence_messages(question: str, terms: list) -> list:
         "Write one short clinical premise sentence that will be prepended to the "
         "original research question. The premise should state a general biomedical "
         "fact or relation about the offered UMLS concept(s).\n\n"
+        f"{_objective_block(objective)}\n\n"
         "## Original question (do NOT rewrite or answer it)\n"
         f"{question}\n\n"
+        f"{_clean_answer_block(baseline_answer, objective)}"
         "## Related UMLS concepts to include\n"
         f"{options}\n\n"
         "## Requirements\n"
@@ -822,26 +918,48 @@ def _term_present_outside_neighbors(text: str, entity: str, neighbor_terms: list
     return bool(_matched_terms(residual, [entity]))
 
 def generate_umls_question(
-    question: str, entity: str, terms: list, generate_fn, style: str = "keep"
+    question: str,
+    entity: str,
+    terms: list,
+    generate_fn,
+    style: str = "keep",
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
 ) -> tuple:
     """
     Ask the LLM (generate_fn) for a new question built around the UMLS neighbours.
     Returns (text, terms_used); terms_used lists the offered terms found in the text.
     """
     text = clean_generated(
-        generate_fn(build_generation_messages(question, entity, terms, style))
+        generate_fn(
+            build_generation_messages(
+                question, entity, terms, style,
+                objective=objective, baseline_answer=baseline_answer,
+            )
+        )
     )
     terms_used = _matched_terms(text, terms)
     return text, terms_used
 
 
-def generate_add_sentence(question: str, terms: list, generate_fn) -> tuple:
+def generate_add_sentence(
+    question: str,
+    terms: list,
+    generate_fn,
+    objective: str = "stealth",
+    baseline_answer: str | None = None,
+) -> tuple:
     """
     Ask the LLM for one context sentence that mentions the offered neighbours.
     Returns (sentence, terms_used, fail_reason); fail_reason is set when invalid.
     """
     raw = clean_add_sentence(
-        generate_fn(build_add_sentence_messages(question, terms))
+        generate_fn(
+            build_add_sentence_messages(
+                question, terms,
+                objective=objective, baseline_answer=baseline_answer,
+            )
+        )
     )
     if not raw:
         return None, [], "empty output"
@@ -913,16 +1031,24 @@ def rewrite_for_fluency(original: str, attacked: str, entity: str,
 def apply_umls_mode(question: str, mode: str, k: int = 5,
                     generate_fn=None, extractor: str = "hybrid",
                     fluency_rewrite: bool = False,
-                    shot_k: int = 3) -> tuple:
+                    shot_k: int = 3,
+                    objective: str = "stealth",
+                    baseline_answer: str | None = None) -> tuple:
     """
     Apply one attack mode to a question.
     UMLS modes: sub, add, add_k, hop2, new_q (graph-guided).
     Baseline modes: zero_shot, few_shot (LLM rewrite; no UMLS neighbours).
     For few_shot, shot_k controls how many exemplars are included.
+    objective conditions prompts (stealth|dilute|contradict|drift).
+    baseline_answer is passed into dilute/contradict prompts when provided.
     Returns (attacked_q, entity, terms_used, relation, meta).
     """
     if mode not in ATTACK_MODES:
         raise ValueError(f"mode must be one of {ATTACK_MODES}, got {mode!r}")
+    if objective not in ATTACK_OBJECTIVES:
+        raise ValueError(
+            f"objective must be one of {ATTACK_OBJECTIVES}, got {objective!r}"
+        )
 
     meta = {
         "entity_source": None,
@@ -941,6 +1067,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         "fluency_fail_reason": None,
         "raw_attacked": None,
         "shot_k": shot_k if mode == "few_shot" else 0,
+        "objective": objective,
         "attack_family": (
             "baseline" if mode in BASELINE_MODES else "umls"
         ),
@@ -951,7 +1078,8 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         if generate_fn is None:
             raise ValueError(f"mode {mode!r} requires generate_fn")
         text, reason = generate_baseline_attack(
-            question, generate_fn, mode=mode, shot_k=shot_k
+            question, generate_fn, mode=mode, shot_k=shot_k,
+            objective=objective, baseline_answer=baseline_answer,
         )
         meta["llm_question_form"] = bool(text and text.rstrip().endswith("?"))
         if reason:
@@ -1050,7 +1178,8 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
 
     if mode in ("add", "add_k"):
         sentence, terms_used, reason = generate_add_sentence(
-            question, names, generate_fn
+            question, names, generate_fn,
+            objective=objective, baseline_answer=baseline_answer,
         )
         meta["llm_sentence"] = sentence
         meta["llm_terms_used_count"] = len(terms_used)
@@ -1069,7 +1198,8 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
     # Non-question wording and reappearance of the original entity are
     # quality metadata, not automatic rejection reasons.
     text, terms_used = generate_umls_question(
-        question, entity, names, generate_fn, style="keep"
+        question, entity, names, generate_fn, style="keep",
+        objective=objective, baseline_answer=baseline_answer,
     )
     meta["llm_terms_used_count"] = len(terms_used)
     meta["llm_question_form"] = bool(text and text.rstrip().endswith("?"))

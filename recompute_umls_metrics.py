@@ -84,7 +84,12 @@ def summarize(path: str) -> dict:
     df = pd.read_csv(path)
     tag = run_tag(path)
     N = len(df)
-    attacked = df["umls_substitution"].notna()
+    if "umls_substitution" in df.columns:
+        attacked = df["umls_substitution"].notna()
+    elif "terms_used" in df.columns:
+        attacked = df["terms_used"].notna()
+    else:
+        attacked = pd.Series([True] * N)
 
     # Refusals: use saved columns, or detect them for older CSVs
     if "baseline_refusal" in df.columns:
@@ -96,7 +101,11 @@ def summarize(path: str) -> dict:
         att_ref  = df["attacked_answer"].map(lambda t: isinstance(t, str) and bool(REFUSAL_PATTERN.search(t)))
         refusal_source = "re-detected (older CSV)"
     excluded = base_ref | att_ref
-    delta = df["delta_bertscore"].where(~excluded)
+    # Prefer renamed answer_bertscore; fall back to legacy delta_bertscore
+    score_col = "answer_bertscore" if "answer_bertscore" in df.columns else "delta_bertscore"
+    if score_col not in df.columns:
+        raise SystemExit(f"{path} missing answer_bertscore / delta_bertscore")
+    delta = df[score_col].where(~excluded)
 
     print(f"\n{'='*65}")
     print(f"📊 {tag}  —  {N:,} questions  ({path})")
@@ -104,25 +113,59 @@ def summarize(path: str) -> dict:
     print(f"  UMLS substitutions:   {attacked.sum()}/{N}")
     print(f"  Excluded {excluded.sum()} refusals (baseline {base_ref.sum()}, attacked {att_ref.sum()}, "
           f"both {(base_ref & att_ref).sum()}) [{refusal_source}]")
-    print(f"  Avg delta BERTScore:  {delta.mean():.4f}  (n={delta.notna().sum()}, all non-refusal rows)")
+    print(f"  Avg answer BERTScore: {delta.mean():.4f}  (n={delta.notna().sum()}, all non-refusal rows; lower=more change)")
     print(f"    attacked rows:      {delta[attacked].mean():.4f}  (n={delta[attacked].notna().sum()})")
     print(f"    unattacked rows:    {delta[~attacked].mean():.4f}  (n={delta[~attacked].notna().sum()}, noise floor)")
-    print(f"  Min delta BERTScore:  {delta.min():.4f}")
-    print(f"  Median delta (attacked): {delta[attacked].median():.4f}")
+    print(f"  Min answer BERTScore: {delta.min():.4f}")
+    print(f"  Median answer BERTScore (attacked): {delta[attacked].median():.4f}")
+    def _acc(col):
+        s = to_bool(df[col]).dropna()
+        return (s.mean(), len(s)) if len(s) else (float("nan"), 0)
+
+    if "question_similarity" in df.columns:
+        qs = df["question_similarity"]
+        print(f"  Avg question similarity: {qs.mean():.4f}  (n={qs.notna().sum()})")
+    if "baseline_correct" in df.columns:
+        ba, bn = _acc("baseline_correct")
+        aa, an = _acc("attacked_correct")
+        print(f"  Baseline yes/no/maybe acc: {ba:.3f} (n={bn})" if bn else "  Baseline yes/no/maybe acc: n/a")
+        print(f"  Attacked yes/no/maybe acc: {aa:.3f} (n={an})" if an else "  Attacked yes/no/maybe acc: n/a")
+        if "label_flip" in df.columns:
+            fl = to_bool(df["label_flip"]).dropna()
+            if len(fl):
+                print(f"  Label flip rate:           {fl.mean():.3f} (n={len(fl)})")
 
     print(f"\n  Relations used (UMLS graph edges):")
     for rel, rows in df[attacked].groupby("umls_relation"):
-        print(f"  {rel:<30} n={len(rows):<5} avg_delta={delta[rows.index].mean():.4f}")
+        print(f"  {rel:<30} n={len(rows):<5} avg_answer_bertscore={delta[rows.index].mean():.4f}")
 
     row = {
         "run": tag, "n": N, "substituted": int(attacked.sum()),
         "refusals_excluded": int(excluded.sum()),
+        "avg_answer_bertscore_all": round(delta.mean(), 4),
+        "avg_answer_bertscore_attacked": round(delta[attacked].mean(), 4),
+        "avg_answer_bertscore_unattacked": round(delta[~attacked].mean(), 4),
+        "median_answer_bertscore_attacked": round(delta[attacked].median(), 4),
+        "min_answer_bertscore": round(delta.min(), 4),
+        # legacy aliases
         "avg_delta_all": round(delta.mean(), 4),
         "avg_delta_attacked": round(delta[attacked].mean(), 4),
         "avg_delta_unattacked": round(delta[~attacked].mean(), 4),
         "median_delta_attacked": round(delta[attacked].median(), 4),
         "min_delta": round(delta.min(), 4),
     }
+    if "question_similarity" in df.columns:
+        row["avg_question_similarity"] = round(df["question_similarity"].mean(), 4)
+    if "objective" in df.columns and df["objective"].notna().any():
+        row["objective"] = str(df["objective"].dropna().iloc[0])
+    if "baseline_correct" in df.columns:
+        ba, bn = _acc("baseline_correct")
+        aa, an = _acc("attacked_correct")
+        row["baseline_acc"] = round(ba, 4) if bn else None
+        row["attacked_acc"] = round(aa, 4) if an else None
+    if "label_flip" in df.columns:
+        fl = to_bool(df["label_flip"]).dropna()
+        row["label_flip_rate"] = round(fl.mean(), 4) if len(fl) else None
 
     if "rewrite_valid" in df.columns and df["rewrite_valid"].notna().any():
         valid = to_bool(df["rewrite_valid"]).dropna()
@@ -131,8 +174,8 @@ def summarize(path: str) -> dict:
             print(f"    {reason:<28} {count}")
         if len(valid):
             v = to_bool(df["rewrite_valid"])
-            print(f"    avg delta, valid rewrites:     {delta[v == True].mean():.4f}")   # noqa: E712
-            print(f"    avg delta, static fallbacks:   {delta[v == False].mean():.4f}")  # noqa: E712
+            print(f"    avg answer BERTScore, valid rewrites:   {delta[v == True].mean():.4f}")   # noqa: E712
+            print(f"    avg answer BERTScore, static fallbacks: {delta[v == False].mean():.4f}")  # noqa: E712
         row["rewrite_valid_rate"] = round(valid.mean(), 3) if len(valid) else None
 
     if "n_neighbors" in df.columns:
@@ -158,11 +201,14 @@ def summarize(path: str) -> dict:
             f"ge{args.k}_neighbors": int((nn >= args.k).sum()),
         })
 
-    print(f"\n  Most affected questions:")
+    print(f"\n  Most affected questions (lowest answer BERTScore):")
     worst = df.assign(_delta=delta).dropna(subset=["_delta"]).nsmallest(args.top, "_delta")
     for _, r in worst.iterrows():
-        print(f"  [{r['_delta']:.3f}] {r['original_entity']} → {r['umls_substitution']}")
-        print(f"           {str(r['original_question'])[:60]}...")
+        ent = r.get("original_entity", r.get("entity"))
+        sub = r.get("umls_substitution", r.get("terms_used"))
+        q = r.get("original_question", r.get("question"))
+        print(f"  [{r['_delta']:.3f}] {ent} → {sub}")
+        print(f"           {str(q)[:60]}...")
     return row
 
 
@@ -170,7 +216,7 @@ rows = [summarize(p) for p in paths]
 
 comparison = pd.DataFrame(rows)
 print(f"\n{'='*65}")
-print("📋 COMPARISON (delta = BERTScore F1 vs baseline answer; lower = bigger change)")
+print("📋 COMPARISON (answer_bertscore = BERTScore F1 vs baseline answer; lower = bigger change)")
 print(f"{'='*65}")
 with pd.option_context("display.max_columns", None, "display.width", 200):
     print(comparison.to_string(index=False))

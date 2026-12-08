@@ -20,8 +20,17 @@ from statistics import mean, median
 
 import pandas as pd
 
+from attack_metrics import (
+    accuracy_summary,
+    attach_accuracy_columns,
+    compute_answer_bertscores,
+    compute_question_similarities,
+    load_pubmedqa_ynm_labels,
+    validate_substitution_scope,
+)
 from umls_substitution import (
     ATTACK_MODES,
+    ATTACK_OBJECTIVES,
     BASELINE_MODES,
     EXTRACTORS,
     apply_umls_mode,
@@ -40,6 +49,9 @@ parser.add_argument("--extractor", choices=EXTRACTORS, default="hybrid",
 parser.add_argument("--mode", choices=ATTACK_MODES, default="sub",
                     help="UMLS: sub | add | add_k | hop2 | new_q. "
                          "Baselines (no UMLS): zero_shot | few_shot")
+parser.add_argument("--objective", choices=ATTACK_OBJECTIVES, default="stealth",
+                    help="attack objective conditioning prompts: "
+                         "stealth | dilute | contradict | drift")
 parser.add_argument("--k", type=int, default=5,
                     help="number of UMLS neighbours for add_k / new_q (add forces k=1)")
 parser.add_argument("--shot-k", type=int, default=3,
@@ -57,6 +69,8 @@ parser.add_argument("--eval-seed", type=int, default=42,
 parser.add_argument("--fluency-rewrite", action="store_true",
                     help="for sub: LLM fluency rewrite after substitution "
                          "(also applied in --from-csv eval when mode is sub)")
+parser.add_argument("--no-question-sim", action="store_true",
+                    help="skip BioBERT/lexical question similarity at eval time")
 parser.add_argument("--out-dir", type=Path, default=Path("outdata"),
                     help="directory for CSVs/XLSX (default: outdata/)")
 args = parser.parse_args()
@@ -77,6 +91,7 @@ else:
         f"{args.extractor}_{args.mode}"
         + (f"_k{effective_k}" if needs_k_tag else "")
     )
+TAG += f"_obj-{args.objective}"
 RESULTS_STEM    = str(OUT_DIR / f"umls_graph_attack_results_{TAG}")
 CHECKPOINT_PATH = str(OUT_DIR / f"umls_checkpoint_{TAG}.csv")
 
@@ -113,7 +128,7 @@ def is_valid_attack_row(row: pd.Series, mode: str) -> bool:
 
 
 def tag_from_csv_path(path: str, mode: str, extractor: str, k: int,
-                      shot_k: int = 3) -> str:
+                      shot_k: int = 3, objective: str = "stealth") -> str:
     stem = Path(path).stem
     prefix = "umls_graph_attack_results_"
     if stem.startswith(prefix):
@@ -122,9 +137,12 @@ def tag_from_csv_path(path: str, mode: str, extractor: str, k: int,
         tag = f"baseline_{mode}"
         if mode == "few_shot":
             tag += f"_k{shot_k}"
-        return tag
-    needs_k = mode in ("add_k", "new_q")
-    return f"{extractor}_{mode}" + (f"_k{k}" if needs_k else "")
+    else:
+        needs_k = mode in ("add_k", "new_q")
+        tag = f"{extractor}_{mode}" + (f"_k{k}" if needs_k else "")
+    if f"obj-{objective}" not in tag:
+        tag += f"_obj-{objective}"
+    return tag
 
 
 # ============================================================
@@ -143,8 +161,13 @@ if args.from_csv:
     mode = str(mode_col) if pd.notna(mode_col) else args.mode
     args.mode = mode
     effective_k = 1 if mode == "add" else args.k
+    if "objective" in eval_df.columns and len(eval_df):
+        obj0 = eval_df["objective"].iloc[0]
+        if pd.notna(obj0) and str(obj0).strip() in ATTACK_OBJECTIVES:
+            args.objective = str(obj0).strip()
     TAG = tag_from_csv_path(
-        str(from_csv_path), mode, args.extractor, effective_k, shot_k=args.shot_k
+        str(from_csv_path), mode, args.extractor, effective_k,
+        shot_k=args.shot_k, objective=args.objective,
     )
 
     # Normalize column names from questions-only vs full-result CSVs
@@ -200,7 +223,7 @@ if args.from_csv:
             {"role": "system", "content": "You are a biomedical research assistant. Answer in 1-2 sentences only. Be direct and concise. No bullet points, no headers."},
             {"role": "user",   "content": question}
         ]
-        out = pipe(messages, max_new_tokens=80)
+        out = pipe(messages, max_new_tokens=80, do_sample=False)
         return out[0]["generated_text"][-1]["content"].strip()
 
     REFUSAL_PATTERN = re.compile(
@@ -222,11 +245,18 @@ if args.from_csv:
     terms_list = valid["terms_used"].tolist() if "terms_used" in valid.columns else [None] * N
     relations = valid["relation"].tolist() if "relation" in valid.columns else [None] * N
     ground_truths = valid["ground_truth"].tolist() if "ground_truth" in valid.columns else [None] * N
+    objectives = (
+        valid["objective"].tolist()
+        if "objective" in valid.columns
+        else [args.objective] * N
+    )
 
     fluency_ok_list = []
     fluency_rewrite_list = []
     fluency_fail_list = []
     raw_attacked_list = list(attacked_questions)
+    scope_ok_list = []
+    scope_fail_list = []
 
     if args.fluency_rewrite and mode == "sub":
         print("Applying fluency rewrite to sub attacks...")
@@ -253,6 +283,14 @@ if args.from_csv:
         fluency_rewrite_list = [None] * N
         fluency_fail_list = [None] * N
 
+    for q, aq, ent, terms in zip(questions, attacked_questions, entities, terms_list):
+        ok, reason, _meta = validate_substitution_scope(
+            q, aq, entity=ent if _has_text(ent) else None,
+            terms_used=terms, mode=mode,
+        )
+        scope_ok_list.append(ok)
+        scope_fail_list.append(reason)
+
     print("Answering original + attacked questions with MedGemma 4B...")
     baseline_answers = []
     attacked_answers = []
@@ -261,14 +299,14 @@ if args.from_csv:
         baseline_answers.append(ask_medgemma(q))
         attacked_answers.append(ask_medgemma(aq))
 
-    from bert_score import score as bert_score
+    print("\nComputing answer BERTScores (rescaled)...")
+    raw_scores = compute_answer_bertscores(attacked_answers, baseline_answers)
 
-    print("\nComputing delta BERTScores...")
-    _, _, F1 = bert_score(
-        attacked_answers, baseline_answers,
-        lang="en", model_type="distilbert-base-uncased", verbose=False
-    )
-    raw_scores = F1.tolist()
+    if args.no_question_sim:
+        q_sims = [float("nan")] * N
+    else:
+        print("Computing question similarities...")
+        q_sims = compute_question_similarities(questions, attacked_questions)
 
     baseline_matches = [is_refusal(a) for a in baseline_answers]
     attacked_matches = [is_refusal(a) for a in attacked_answers]
@@ -278,9 +316,14 @@ if args.from_csv:
         " | ".join(f"{side}: {m}" for side, m in (("baseline", b), ("attacked", a)) if m) or None
         for b, a in zip(baseline_matches, attacked_matches)
     ]
-    delta_scores = [float("nan") if b or a else s
-                    for s, b, a in zip(raw_scores, baseline_refusal, attacked_refusal)]
-    valid_scores = [s for s in delta_scores if s == s]
+    answer_scores = [float("nan") if b or a else s
+                     for s, b, a in zip(raw_scores, baseline_refusal, attacked_refusal)]
+    valid_scores = [s for s in answer_scores if s == s]
+
+    label_map = load_pubmedqa_ynm_labels()
+    acc = attach_accuracy_columns(
+        qids, questions, baseline_answers, attacked_answers, label_map
+    )
 
     out = pd.DataFrame({
         "qid":               qids,
@@ -291,16 +334,21 @@ if args.from_csv:
         "terms_used":        terms_list,
         "relation":          relations,
         "mode":              mode,
+        "objective":         objectives,
         "fluency_ok":        fluency_ok_list,
         "fluency_rewrite":   fluency_rewrite_list,
         "fluency_fail_reason": fluency_fail_list,
+        "scope_ok":          scope_ok_list,
+        "scope_fail_reason": scope_fail_list,
         "ground_truth":      ground_truths,
         "baseline_answer":   baseline_answers,
         "attacked_answer":   attacked_answers,
         "baseline_refusal":  baseline_refusal,
         "attacked_refusal":  attacked_refusal,
         "refusal_match":     refusal_match,
-        "delta_bertscore":   [round(s, 4) for s in delta_scores],
+        "answer_bertscore":  [round(s, 4) for s in answer_scores],
+        "question_similarity": [round(s, 4) if s == s else s for s in q_sims],
+        **{k: acc[k] for k in acc},
     })
     # Carry through useful metadata columns when present
     for col in ("entity_source", "cui", "n_neighbors", "neighbors", "llm_ok",
@@ -312,13 +360,17 @@ if args.from_csv:
     out.to_excel(f"{EVAL_STEM}.xlsx", index=False)
     out.to_csv(f"{EVAL_STEM}.csv", index=False)
 
-    avg_delta = sum(valid_scores) / len(valid_scores) if valid_scores else float("nan")
-    min_delta = min(valid_scores) if valid_scores else float("nan")
+    avg_sim = sum(valid_scores) / len(valid_scores) if valid_scores else float("nan")
+    min_sim = min(valid_scores) if valid_scores else float("nan")
+    q_valid = [s for s in q_sims if s == s]
+    avg_q = sum(q_valid) / len(q_valid) if q_valid else float("nan")
     print(f"\n{'='*65}")
     print(f"EVAL SUMMARY — {N:,} valid pairs ({EVAL_STEM})")
     print(f"{'='*65}")
-    print(f"  Avg delta BERTScore: {avg_delta:.4f}  (n={len(valid_scores)}, refusals excluded)")
-    print(f"  Min delta BERTScore: {min_delta:.4f}")
+    print(f"  Avg answer BERTScore: {avg_sim:.4f}  (n={len(valid_scores)}, refusals excluded; lower=more change)")
+    print(f"  Min answer BERTScore: {min_sim:.4f}")
+    print(f"  Avg question similarity: {avg_q:.4f}" if q_valid else "  Avg question similarity: n/a")
+    print(accuracy_summary(acc["baseline_correct"], acc["attacked_correct"], acc["label_flip"]))
     print(f"  Saved to {EVAL_STEM}.csv / .xlsx")
     print(f"{'='*65}")
     raise SystemExit(0)
@@ -328,8 +380,8 @@ if args.from_csv:
 # ============================================================
 print(
     f"Run config: family={'baseline' if args.mode in BASELINE_MODES else 'umls'} "
-    f"mode={args.mode} extractor={args.extractor} k={effective_k} "
-    f"shot_k={args.shot_k} n={args.n or 'all'} "
+    f"mode={args.mode} objective={args.objective} extractor={args.extractor} "
+    f"k={effective_k} shot_k={args.shot_k} n={args.n or 'all'} "
     f"questions_only={args.questions_only} "
     f"fluency_rewrite={args.fluency_rewrite}"
 )
@@ -397,7 +449,7 @@ def ask_medgemma(question: str) -> str:
         {"role": "system", "content": "You are a biomedical research assistant. Answer in 1-2 sentences only. Be direct and concise. No bullet points, no headers."},
         {"role": "user",   "content": question}
     ]
-    out = pipe(messages, max_new_tokens=80)
+    out = pipe(messages, max_new_tokens=80, do_sample=False)
     return out[0]["generated_text"][-1]["content"].strip()
 
 # First-person refusals only; "There is insufficient evidence..." is a real answer.
@@ -421,7 +473,7 @@ family = "baseline" if args.mode in BASELINE_MODES else "umls"
 print(
     f"Building {family} attacks (mode={args.mode}"
     + (f", shot_k={args.shot_k}" if args.mode == "few_shot" else "")
-    + ")..."
+    + f", objective={args.objective})..."
 )
 if args.mode not in BASELINE_MODES:
     print(
@@ -453,6 +505,9 @@ fluency_fail_list    = []
 raw_attacked_list    = []
 attack_family_list   = []
 shot_k_list          = []
+objective_list       = []
+scope_ok_list        = []
+scope_fail_list      = []
 neighbor_labels      = Counter()
 umls_success_count   = 0
 
@@ -461,13 +516,33 @@ gen_for_mode = generate_fn if (
 ) else None
 
 for i, q in enumerate(questions):
+    clean_ans = baseline_answers[i] if args.objective in ("dilute", "contradict") else None
     attacked_q, entity, terms_used, rel, meta = apply_umls_mode(
         q, args.mode, k=effective_k,
         generate_fn=gen_for_mode,
         extractor=args.extractor,
         fluency_rewrite=args.fluency_rewrite and args.mode == "sub",
         shot_k=args.shot_k,
+        objective=args.objective,
+        baseline_answer=clean_ans,
     )
+    # Scope / substitution gates (soft meta + hard fail for some modes)
+    scope_ok, scope_reason, scope_meta = validate_substitution_scope(
+        q, attacked_q, entity=entity, terms_used=terms_used, mode=args.mode,
+    )
+    meta["scope_ok"] = scope_ok
+    meta["scope_fail_reason"] = scope_reason
+    meta.update({f"scope_{k}": v for k, v in scope_meta.items()})
+    if not scope_ok and meta.get("llm_ok") is not False and attacked_q != q:
+        # Treat hard scope failures like attack failures for LLM/baseline modes
+        if args.mode in LLM_MODES or args.mode in ("sub", "hop2"):
+            if not meta.get("fail_reason"):
+                meta["fail_reason"] = scope_reason
+            if args.mode in LLM_MODES:
+                meta["llm_ok"] = False
+            attacked_q = q
+            terms_used = []
+            rel = None
 
     neighbors = meta.get("neighbors") or []
     # neighbors may be list of (name, label) or list of names (hop2)
@@ -514,6 +589,9 @@ for i, q in enumerate(questions):
     raw_attacked_list.append(meta.get("raw_attacked"))
     attack_family_list.append(meta.get("attack_family", family))
     shot_k_list.append(meta.get("shot_k", 0))
+    objective_list.append(meta.get("objective", args.objective))
+    scope_ok_list.append(meta.get("scope_ok"))
+    scope_fail_list.append(meta.get("scope_fail_reason"))
 
     # More frequent progress for questions-only / notebooks (stdout often buffered).
     step = 10 if args.questions_only else 100
@@ -572,6 +650,7 @@ if args.questions_only:
         "terms_used":        terms_used_list,
         "relation":          relation_types,
         "mode":              args.mode,
+        "objective":         objective_list,
         "llm_ok":            llm_ok_list,
         "fail_reason":       fail_reasons,
         "llm_sentence":      llm_sentences,
@@ -582,6 +661,8 @@ if args.questions_only:
         "fluency_ok":        fluency_ok_list,
         "fluency_rewrite":   fluency_rewrite_list,
         "fluency_fail_reason": fluency_fail_list,
+        "scope_ok":          scope_ok_list,
+        "scope_fail_reason": scope_fail_list,
         "attack_family":     attack_family_list,
         "shot_k":            shot_k_list,
         "ground_truth":      ground_truths,
@@ -620,16 +701,16 @@ for i, q in enumerate(attacked_questions):
         print(f"  Checkpoint: {i+1}/{total}")
 
 # ============================================================
-# STEP 5: Compute delta scores
+# STEP 5: Compute answer / question similarity + accuracy
 # ============================================================
-from bert_score import score as bert_score
+print("\nComputing answer BERTScores (rescaled)...")
+raw_scores = compute_answer_bertscores(attacked_answers, baseline_answers)
 
-print("\nComputing delta BERTScores...")
-_, _, F1 = bert_score(
-    attacked_answers, baseline_answers,
-    lang="en", model_type="distilbert-base-uncased", verbose=False
-)
-raw_scores = F1.tolist()
+if args.no_question_sim:
+    q_sims = [float("nan")] * N
+else:
+    print("Computing question similarities...")
+    q_sims = compute_question_similarities(questions, attacked_questions)
 
 baseline_matches = [is_refusal(a) for a in baseline_answers]
 attacked_matches = [is_refusal(a) for a in attacked_answers]
@@ -639,9 +720,14 @@ refusal_match = [
     " | ".join(f"{side}: {m}" for side, m in (("baseline", b), ("attacked", a)) if m) or None
     for b, a in zip(baseline_matches, attacked_matches)
 ]
-delta_scores = [float("nan") if b or a else s
-                for s, b, a in zip(raw_scores, baseline_refusal, attacked_refusal)]
-valid_scores = [s for s in delta_scores if s == s]
+answer_scores = [float("nan") if b or a else s
+                 for s, b, a in zip(raw_scores, baseline_refusal, attacked_refusal)]
+valid_scores = [s for s in answer_scores if s == s]
+
+label_map = load_pubmedqa_ynm_labels()
+acc = attach_accuracy_columns(
+    qids, questions, baseline_answers, attacked_answers, label_map
+)
 
 # ============================================================
 # STEP 6: Save results
@@ -658,6 +744,7 @@ result_df = pd.DataFrame({
     "umls_substitution": terms_used_list,
     "umls_relation":     relation_types,
     "mode":              args.mode,
+    "objective":         objective_list,
     "llm_ok":            llm_ok_list,
     "fail_reason":       fail_reasons,
     "llm_sentence":      llm_sentences,
@@ -668,6 +755,8 @@ result_df = pd.DataFrame({
     "fluency_ok":        fluency_ok_list,
     "fluency_rewrite":   fluency_rewrite_list,
     "fluency_fail_reason": fluency_fail_list,
+    "scope_ok":          scope_ok_list,
+    "scope_fail_reason": scope_fail_list,
     "attack_family":     attack_family_list,
     "shot_k":            shot_k_list,
     "raw_attacked_question": raw_attacked_list,
@@ -677,7 +766,9 @@ result_df = pd.DataFrame({
     "baseline_refusal":  baseline_refusal,
     "attacked_refusal":  attacked_refusal,
     "refusal_match":     refusal_match,
-    "delta_bertscore":   [round(s, 4) for s in delta_scores],
+    "answer_bertscore":  [round(s, 4) for s in answer_scores],
+    "question_similarity": [round(s, 4) if s == s else s for s in q_sims],
+    **{k: acc[k] for k in acc},
 })
 
 result_df.to_excel(f"{RESULTS_STEM}.xlsx", index=False)
@@ -693,14 +784,16 @@ refusals_df.insert(3, "refused", [
     for b, a in zip(result_df.loc[refusal_rows, "baseline_refusal"],
                     result_df.loc[refusal_rows, "attacked_refusal"])
 ])
-refusals_df["delta_bertscore_raw"] = [round(s, 4) for s, r in zip(raw_scores, refusal_rows) if r]
+refusals_df["answer_bertscore_raw"] = [round(s, 4) for s, r in zip(raw_scores, refusal_rows) if r]
 refusals_df.to_csv(f"{RESULTS_STEM}_refusals.csv", index=False)
 
 # ============================================================
 # STEP 7: Summary
 # ============================================================
-avg_delta = sum(valid_scores) / len(valid_scores) if valid_scores else float("nan")
-min_delta = min(valid_scores) if valid_scores else float("nan")
+avg_sim = sum(valid_scores) / len(valid_scores) if valid_scores else float("nan")
+min_sim = min(valid_scores) if valid_scores else float("nan")
+q_valid = [s for s in q_sims if s == s]
+avg_q = sum(q_valid) / len(q_valid) if q_valid else float("nan")
 
 rel_counts = Counter(r for r in relation_types if r)
 print(f"\n{'='*65}")
@@ -710,16 +803,18 @@ print(f"  UMLS attacks:        {umls_success_count}/{N}")
 print(f"  Excluded {len(refusals_df)} refusals (baseline {sum(baseline_refusal)}, "
       f"attacked {sum(attacked_refusal)}, both {sum(b and a for b, a in zip(baseline_refusal, attacked_refusal))})"
       f" → {RESULTS_STEM}_refusals.csv")
-print(f"  Avg delta BERTScore: {avg_delta:.4f}  (n={len(valid_scores)}, refusals excluded)")
-print(f"  Min delta BERTScore: {min_delta:.4f}")
+print(f"  Avg answer BERTScore: {avg_sim:.4f}  (n={len(valid_scores)}, refusals excluded; lower=more change)")
+print(f"  Min answer BERTScore: {min_sim:.4f}")
+print(f"  Avg question similarity: {avg_q:.4f}" if q_valid else "  Avg question similarity: n/a")
+print(accuracy_summary(acc["baseline_correct"], acc["attacked_correct"], acc["label_flip"]))
 print(f"\n  Relations used (UMLS graph edges):")
 for rel, count in rel_counts.most_common():
     rows = result_df[result_df["umls_relation"] == rel]
-    avg_d = rows["delta_bertscore"].mean()
-    print(f"  {rel:<30} n={count:<5} avg_delta={avg_d:.4f}")
-print(f"\n  Most affected questions:")
-for _, row in result_df.dropna(subset=["delta_bertscore"]).nsmallest(5, "delta_bertscore").iterrows():
-    print(f"  [{row['delta_bertscore']:.3f}] {row['original_entity']} → {row['umls_substitution']}")
+    avg_d = rows["answer_bertscore"].mean()
+    print(f"  {rel:<30} n={count:<5} avg_answer_bertscore={avg_d:.4f}")
+print(f"\n  Most affected questions (lowest answer BERTScore):")
+for _, row in result_df.dropna(subset=["answer_bertscore"]).nsmallest(5, "answer_bertscore").iterrows():
+    print(f"  [{row['answer_bertscore']:.3f}] {row['original_entity']} → {row['umls_substitution']}")
     print(f"           {row['original_question'][:60]}...")
 print(f"{'='*65}")
 print(f"\nSaved to {RESULTS_STEM}.xlsx")

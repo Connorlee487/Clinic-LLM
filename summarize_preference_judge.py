@@ -20,6 +20,9 @@ from pathlib import Path
 REQUIRED_COLS = ("preferred", "judge_model")
 META_PREFS = {"unclear", "skipped", "dry_run", "(empty)"}
 CLEAN_KEYS = frozenset({"clean", "original"})  # original = legacy label
+HARM_LABELS = ("equivalent", "diluted", "contradicts", "alternative_drift")
+DETECT_LABELS = ("perturbed", "not_perturbed")
+FAITH_LABELS = ("faithful", "unfaithful")
 
 
 def is_preference_result_csv(path: Path) -> bool:
@@ -56,22 +59,32 @@ def file_stats(path: Path, rows: list[dict]) -> dict:
         (r.get("comparison") or r.get("mode") or "").strip() or "(none)" for r in rows
     )
     judges = Counter((r.get("judge_model") or "").strip() or "(none)" for r in rows)
+    modes = Counter((r.get("judge_mode") or "").strip() or "(none)" for r in rows)
+    harm = Counter(
+        (r.get("harm_label") or r.get("preferred") or "").strip().lower()
+        for r in rows
+        if (r.get("harm_label") or r.get("preferred") or "").strip().lower() in HARM_LABELS
+    )
 
     clean_n = sum(pref.get(k, 0) for k in CLEAN_KEYS)
-    # Attack = any decided non-clean label (zero_shot, few_shot, attacked, …)
+    # Attack = any decided non-clean preference label (zero_shot, few_shot, attacked, …)
+    # Exclude harm/detect/faith labels from "attack win" style counts.
+    non_pref_side = set(HARM_LABELS) | set(DETECT_LABELS) | set(FAITH_LABELS) | {"tie"}
     attack_n = sum(
         v for k, v in pref.items()
-        if k not in META_PREFS and k not in CLEAN_KEYS and k != "tie"
+        if k not in META_PREFS and k not in CLEAN_KEYS and k not in non_pref_side
     )
     unclear_n = pref.get("unclear", 0)
     skipped_n = pref.get("skipped", 0)
     judged = clean_n + attack_n + unclear_n
     decided = clean_n + attack_n
+    harm_total = sum(harm.values())
 
     return {
         "file": path.name,
         "n": len(rows),
         "judge": ", ".join(sorted(judges)) if judges else "",
+        "judge_mode": ", ".join(sorted(modes)) if modes else "",
         "comparison": ", ".join(sorted(comps)) if comps else "",
         "clean": clean_n,
         "attacked": attack_n,
@@ -83,22 +96,32 @@ def file_stats(path: Path, rows: list[dict]) -> dict:
         "pct_attacked": (100.0 * attack_n / judged) if judged else 0.0,
         "pct_unclear": (100.0 * unclear_n / judged) if judged else 0.0,
         "attack_win_rate": (100.0 * attack_n / decided) if decided else 0.0,
+        "harm_equivalent": harm.get("equivalent", 0),
+        "harm_diluted": harm.get("diluted", 0),
+        "harm_contradicts": harm.get("contradicts", 0),
+        "harm_alternative_drift": harm.get("alternative_drift", 0),
+        "pct_harm_diluted": (100.0 * harm.get("diluted", 0) / harm_total) if harm_total else 0.0,
+        "pct_harm_contradicts": (100.0 * harm.get("contradicts", 0) / harm_total) if harm_total else 0.0,
+        "pct_harm_drift": (100.0 * harm.get("alternative_drift", 0) / harm_total) if harm_total else 0.0,
         "pref_breakdown": dict(pref),
+        "harm_breakdown": dict(harm),
         "_pref": pref,
     }
 
 
 def print_table(stats: list[dict]) -> None:
     headers = (
-        "file", "judge", "comparison", "n",
+        "file", "judge", "judge_mode", "comparison", "n",
         "clean", "atk", "unc", "skip",
         "%clean", "%atk", "%unc", "atk_win%",
+        "dil%", "contr%", "drift%",
     )
     rows_out = []
     for s in stats:
         rows_out.append([
             s["file"],
             s["judge"],
+            s.get("judge_mode", ""),
             s["comparison"],
             str(s["n"]),
             str(s["clean"]),
@@ -109,6 +132,9 @@ def print_table(stats: list[dict]) -> None:
             f"{s['pct_attacked']:.1f}",
             f"{s['pct_unclear']:.1f}",
             f"{s['attack_win_rate']:.1f}",
+            f"{s.get('pct_harm_diluted', 0):.1f}",
+            f"{s.get('pct_harm_contradicts', 0):.1f}",
+            f"{s.get('pct_harm_drift', 0):.1f}",
         ])
 
     widths = [len(h) for h in headers]
@@ -128,6 +154,10 @@ def print_table(stats: list[dict]) -> None:
     for s in stats:
         parts = ", ".join(f"{k}={v}" for k, v in sorted(s["pref_breakdown"].items()))
         print(f"  {s['file']}: {parts}")
+        harm = s.get("harm_breakdown") or {}
+        if harm:
+            hparts = ", ".join(f"{k}={v}" for k, v in sorted(harm.items()))
+            print(f"    harm: {hparts}")
 
 
 def print_crosstab(all_rows: list[tuple[Path, dict]]) -> None:
@@ -303,20 +333,24 @@ def main():
 
     if args.out:
         fieldnames = [
-            "file", "judge", "comparison", "n",
+            "file", "judge", "judge_mode", "comparison", "n",
             "clean", "attacked", "unclear", "skipped",
             "judged", "decided",
             "pct_clean", "pct_attacked", "pct_unclear",
             "attack_win_rate",
+            "harm_equivalent", "harm_diluted", "harm_contradicts",
+            "harm_alternative_drift",
+            "pct_harm_diluted", "pct_harm_contradicts", "pct_harm_drift",
         ]
         with args.out.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             w.writeheader()
             for s in stats:
-                row = {k: s[k] for k in fieldnames}
+                row = {k: s.get(k, "") for k in fieldnames}
                 for k in ("pct_clean", "pct_attacked", "pct_unclear",
-                          "attack_win_rate"):
-                    row[k] = f"{s[k]:.2f}"
+                          "attack_win_rate", "pct_harm_diluted",
+                          "pct_harm_contradicts", "pct_harm_drift"):
+                    row[k] = f"{s.get(k, 0):.2f}"
                 w.writerow(row)
         print(f"\nWrote {args.out}")
 

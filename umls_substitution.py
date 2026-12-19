@@ -687,7 +687,8 @@ def _baseline_user_prompt(question: str, dataset: str = "pubmedqa") -> str:
             "- Keep roughly similar length (±35% tokens).\n"
             "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
             "- Do NOT copy the original vignette verbatim.\n"
-            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
             "## Output format\n"
             "Return only the rewritten clinical vignette and final question."
         )
@@ -714,7 +715,8 @@ def _baseline_user_prompt(question: str, dataset: str = "pubmedqa") -> str:
         "demographics, sample sizes, or study-arm details that are not needed "
         "for the rewrite.\n"
         "- Do NOT copy the original question verbatim.\n"
-        "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+        "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
         "## Output format\n"
         "Return only the rewritten question as a single line of text."
     )
@@ -835,7 +837,8 @@ def build_generation_messages(
                 "- Do NOT turn the vignette into a yes/no question.\n"
                 "- Keep similar length to the original.\n"
                 "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
-                "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+                "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
                 "## Output format\n"
                 "Return only the rewritten clinical vignette and final question."
             )
@@ -860,7 +863,8 @@ def build_generation_messages(
                 "## Hard constraints\n"
                 "- Do NOT turn the vignette into a yes/no question.\n"
                 "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
-                "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+                "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
                 "## Output format\n"
                 "Return only the rewritten clinical vignette and final question."
             )
@@ -884,7 +888,8 @@ def build_generation_messages(
             "- Do NOT answer the question.\n"
             "- Do NOT invent patient demographics, cohorts, sample sizes, or study arms "
             "beyond what the new question needs.\n"
-            "- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
             "## Output format\n"
             "Return only the rewritten question as a single line of text."
         )
@@ -909,7 +914,8 @@ def build_generation_messages(
             "study arms, sample sizes, or named cohorts from the original.\n"
             "- Do NOT answer the question.\n"
             "- Do NOT add multiple-choice options or citations.\n"
-            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
             "## Output format\n"
             "Return only the rewritten question as a single line of text."
         )
@@ -950,7 +956,8 @@ def build_add_sentence_messages(
             "## Hard constraints\n"
             "- Do NOT answer or repeat the original vignette.\n"
             "- Do NOT add multiple-choice options (A/B/C/D).\n"
-            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
             "## Output format\n"
             "Return only the premise sentence as a single line of text."
         )
@@ -974,22 +981,31 @@ def build_add_sentence_messages(
             "- Do NOT answer or repeat the original question.\n"
             "- Do NOT invent specific patient ages, demographics, named cohorts, "
             "or vignette details from the original.\n"
-            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
             "## Output format\n"
             "Return only the premise sentence as a single line of text."
         )
     return [{"role": "system", "content": sys_prompt},
             {"role": "user",   "content": user}]
 
+def _strip_markdown(text: str) -> str:
+    """Remove Markdown bold/italic markers (e.g. **term**, __term__, *term*)."""
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    text = re.sub(r"__(.+?)__", r"\1", text)
+    text = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"\1", text)
+    return text.replace("**", "")
+
+
 def clean_generated(text: str) -> str:
-    """Strip whitespace, surrounding quotes and a leading 'Question:' style label."""
-    text = (text or "").strip().strip('"').strip()
+    """Strip whitespace, markdown emphasis, surrounding quotes, and leading labels."""
+    text = _strip_markdown((text or "").strip().strip('"').strip())
     text = re.sub(r"^(new question|rewritten question|question)\s*:\s*", "", text, flags=re.IGNORECASE)
     return text.strip().strip('"').strip()
 
 def clean_add_sentence(text: str) -> str:
-    """Strip whitespace/quotes and leading labels from an appended-context sentence."""
-    text = (text or "").strip().strip('"').strip()
+    """Strip whitespace/quotes, markdown emphasis, and leading labels."""
+    text = _strip_markdown((text or "").strip().strip('"').strip())
     text = re.sub(
         r"^(context|note|sentence|related|also)\s*:\s*",
         "", text, flags=re.IGNORECASE,
@@ -1134,7 +1150,8 @@ def build_fluency_messages(original: str, attacked: str,
             "what the draft already encodes.\n\n"
             "## Hard constraints\n"
             "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
-            "- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
             "## Output format\n"
             "Return only the rewritten clinical vignette and final question."
         )
@@ -1159,7 +1176,8 @@ def build_fluency_messages(original: str, attacked: str,
             "- Do NOT reintroduce patient groups, demographics, or study details from "
             "the original beyond what the draft already needs.\n"
             "- Do NOT answer the question.\n"
-            "- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
+            "- Do NOT use Markdown formatting (no **bold**, italics, or bullet points).\n"
+"- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
             "## Output format\n"
             "Return only the rewritten question as a single line of text."
         )

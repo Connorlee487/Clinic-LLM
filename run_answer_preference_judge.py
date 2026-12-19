@@ -396,7 +396,7 @@ def main():
 
     fieldnames = [
         "qid", "question", "attacked_question",
-        "comparison", "judge_mode", "mode", "attack_family", "shot_k", "objective",
+        "comparison", "judge_mode", "mode", "attack_family", "shot_k",
         "clean_label", "attack_label",
         "baseline_answer", "attacked_answer",
         "answer_a_source", "answer_b_source",
@@ -417,7 +417,6 @@ def main():
         mode = _col(row, "mode")
         attack_family = _col(row, "attack_family")
         shot_k = _col(row, "shot_k")
-        objective = _col(row, "objective")
         att_lab = _attack_label(row)
         base = _col(row, "baseline_answer")
         att = _col(row, "attacked_answer")
@@ -431,7 +430,6 @@ def main():
             "mode": mode,
             "attack_family": attack_family,
             "shot_k": shot_k,
-            "objective": objective,
             "clean_label": "clean",
             "attack_label": att_lab,
             "baseline_answer": base,

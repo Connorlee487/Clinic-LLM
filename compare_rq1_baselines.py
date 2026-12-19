@@ -1,7 +1,7 @@
 # ============================================================
 # compare_rq1_baselines.py
 # Unified RQ1 table: zero_shot / few_shot / umls_* / drug_kg_*
-# across objective × automatic metrics from eval/result CSVs.
+# across attack family × automatic metrics from eval/result CSVs.
 #
 # Usage:
 #   python compare_rq1_baselines.py outdata/umls_eval_*.csv
@@ -79,11 +79,6 @@ def summarize_one(path: str) -> dict:
         "path": path,
         "family": family_from_row(df, tag),
         "mode": mode_from_df(df, tag),
-        "objective": (
-            str(df["objective"].dropna().iloc[0])
-            if "objective" in df.columns and df["objective"].notna().any()
-            else ""
-        ),
         "n": N,
     }
 
@@ -160,7 +155,7 @@ def main():
     # Prefer baseline / umls / drug ordering then mode
     family_order = {"baseline": 0, "umls": 1, "drug_kg": 2}
     comparison["_ord"] = comparison["family"].map(lambda f: family_order.get(f, 9))
-    comparison = comparison.sort_values(["objective", "_ord", "mode", "run"]).drop(columns=["_ord"])
+    comparison = comparison.sort_values(["_ord", "mode", "run"]).drop(columns=["_ord"])
 
     print(f"{'='*72}")
     print("RQ1 COMPARISON (KG vs LLM-only baselines)")

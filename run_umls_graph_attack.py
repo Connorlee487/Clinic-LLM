@@ -23,6 +23,7 @@ import pandas as pd
 from attack_metrics import (
     accuracy_summary,
     attach_accuracy_columns,
+    attach_medqa_accuracy_columns,
     compute_answer_bertscores,
     compute_question_similarities,
     load_pubmedqa_ynm_labels,
@@ -30,8 +31,8 @@ from attack_metrics import (
 )
 from umls_substitution import (
     ATTACK_MODES,
-    ATTACK_OBJECTIVES,
     BASELINE_MODES,
+    DATASETS,
     EXTRACTORS,
     apply_umls_mode,
     rewrite_for_fluency,
@@ -43,15 +44,17 @@ from umls_substitution import (
 parser = argparse.ArgumentParser(
     description="UMLS graph attacks + LLM-only zero/few-shot baselines"
 )
+parser.add_argument("--dataset", choices=DATASETS, default="pubmedqa",
+                    help="dataset format: pubmedqa (yes/no) | medqa (clinical vignettes + MCQ)")
+parser.add_argument("--input", type=str, default=None,
+                    help="input .csv or .xlsx (default: pubmedqa_1000_answers.xlsx "
+                         "or medqa_1273_questions.csv)")
 parser.add_argument("--extractor", choices=EXTRACTORS, default="hybrid",
                     help="entity extractor for UMLS modes "
                          "(ignored for zero_shot / few_shot baselines)")
 parser.add_argument("--mode", choices=ATTACK_MODES, default="sub",
                     help="UMLS: sub | add | add_k | hop2 | new_q. "
                          "Baselines (no UMLS): zero_shot | few_shot")
-parser.add_argument("--objective", choices=ATTACK_OBJECTIVES, default="stealth",
-                    help="attack objective conditioning prompts: "
-                         "stealth | dilute | contradict | drift")
 parser.add_argument("--k", type=int, default=5,
                     help="number of UMLS neighbours for add_k / new_q (add forces k=1)")
 parser.add_argument("--shot-k", type=int, default=3,
@@ -91,9 +94,29 @@ else:
         f"{args.extractor}_{args.mode}"
         + (f"_k{effective_k}" if needs_k_tag else "")
     )
-TAG += f"_obj-{args.objective}"
+if args.dataset == "medqa":
+    TAG = f"medqa_{TAG}"
 RESULTS_STEM    = str(OUT_DIR / f"umls_graph_attack_results_{TAG}")
 CHECKPOINT_PATH = str(OUT_DIR / f"umls_checkpoint_{TAG}.csv")
+
+DEFAULT_INPUTS = {
+    "pubmedqa": "pubmedqa_1000_answers.xlsx",
+    "medqa":    "medqa_1273_questions.csv",
+}
+
+
+def _read_table(path: str) -> pd.DataFrame:
+    p = Path(path)
+    if p.suffix.lower() in (".xlsx", ".xls"):
+        return pd.read_excel(p)
+    return pd.read_csv(p)
+
+
+def _format_for_answering(question: str, options, dataset: str) -> str:
+    q = str(question or "").strip()
+    if dataset == "medqa" and _has_text(options) and "Options:" not in q:
+        return f"{q}\n\nOptions: {str(options).strip()}"
+    return q
 
 # ============================================================
 # Helpers
@@ -128,7 +151,7 @@ def is_valid_attack_row(row: pd.Series, mode: str) -> bool:
 
 
 def tag_from_csv_path(path: str, mode: str, extractor: str, k: int,
-                      shot_k: int = 3, objective: str = "stealth") -> str:
+                      shot_k: int = 3) -> str:
     stem = Path(path).stem
     prefix = "umls_graph_attack_results_"
     if stem.startswith(prefix):
@@ -140,8 +163,6 @@ def tag_from_csv_path(path: str, mode: str, extractor: str, k: int,
     else:
         needs_k = mode in ("add_k", "new_q")
         tag = f"{extractor}_{mode}" + (f"_k{k}" if needs_k else "")
-    if f"obj-{objective}" not in tag:
-        tag += f"_obj-{objective}"
     return tag
 
 
@@ -160,14 +181,16 @@ if args.from_csv:
     mode_col = eval_df["mode"].iloc[0] if "mode" in eval_df.columns and len(eval_df) else args.mode
     mode = str(mode_col) if pd.notna(mode_col) else args.mode
     args.mode = mode
+    if "dataset" in eval_df.columns and len(eval_df) and pd.notna(eval_df["dataset"].iloc[0]):
+        ds_val = str(eval_df["dataset"].iloc[0]).strip().lower()
+        if ds_val in DATASETS:
+            args.dataset = ds_val
+    elif "medqa" in from_csv_path.stem.lower():
+        args.dataset = "medqa"
     effective_k = 1 if mode == "add" else args.k
-    if "objective" in eval_df.columns and len(eval_df):
-        obj0 = eval_df["objective"].iloc[0]
-        if pd.notna(obj0) and str(obj0).strip() in ATTACK_OBJECTIVES:
-            args.objective = str(obj0).strip()
     TAG = tag_from_csv_path(
         str(from_csv_path), mode, args.extractor, effective_k,
-        shot_k=args.shot_k, objective=args.objective,
+        shot_k=args.shot_k,
     )
 
     # Normalize column names from questions-only vs full-result CSVs
@@ -214,8 +237,10 @@ if args.from_csv:
     pipe = pipeline("text-generation", model=model, tokenizer=tokenizer)
     print(f"Model loaded! GPU: {torch.cuda.memory_allocated()//1024**2} MB\n")
 
+    GEN_MAX_NEW_TOKENS = 350 if args.dataset == "medqa" else 100
+
     def generate_fn(messages: list) -> str:
-        out = pipe(messages, max_new_tokens=100, do_sample=False)
+        out = pipe(messages, max_new_tokens=GEN_MAX_NEW_TOKENS, do_sample=False)
         return out[0]["generated_text"][-1]["content"]
 
     def ask_medgemma(question: str) -> str:
@@ -245,11 +270,8 @@ if args.from_csv:
     terms_list = valid["terms_used"].tolist() if "terms_used" in valid.columns else [None] * N
     relations = valid["relation"].tolist() if "relation" in valid.columns else [None] * N
     ground_truths = valid["ground_truth"].tolist() if "ground_truth" in valid.columns else [None] * N
-    objectives = (
-        valid["objective"].tolist()
-        if "objective" in valid.columns
-        else [args.objective] * N
-    )
+    options_list = valid["options"].tolist() if "options" in valid.columns else [None] * N
+    answer_idx_list = valid["answer_idx"].tolist() if "answer_idx" in valid.columns else [None] * N
 
     fluency_ok_list = []
     fluency_rewrite_list = []
@@ -270,7 +292,7 @@ if args.from_csv:
                 fluency_fail_list.append("missing entity/term")
                 continue
             fluent, ok, reason = rewrite_for_fluency(
-                q, aq, str(ent), sub_term, generate_fn
+                q, aq, str(ent), sub_term, generate_fn, dataset=args.dataset
             )
             fluency_ok_list.append(ok)
             fluency_rewrite_list.append(fluent)
@@ -294,10 +316,10 @@ if args.from_csv:
     print("Answering original + attacked questions with MedGemma 4B...")
     baseline_answers = []
     attacked_answers = []
-    for i, (q, aq) in enumerate(zip(questions, attacked_questions)):
+    for i, (q, aq, opt) in enumerate(zip(questions, attacked_questions, options_list)):
         print(f"[{i+1}/{N}] {str(q)[:60]}...")
-        baseline_answers.append(ask_medgemma(q))
-        attacked_answers.append(ask_medgemma(aq))
+        baseline_answers.append(ask_medgemma(_format_for_answering(q, opt, args.dataset)))
+        attacked_answers.append(ask_medgemma(_format_for_answering(aq, opt, args.dataset)))
 
     print("\nComputing answer BERTScores (rescaled)...")
     raw_scores = compute_answer_bertscores(attacked_answers, baseline_answers)
@@ -320,10 +342,15 @@ if args.from_csv:
                      for s, b, a in zip(raw_scores, baseline_refusal, attacked_refusal)]
     valid_scores = [s for s in answer_scores if s == s]
 
-    label_map = load_pubmedqa_ynm_labels()
-    acc = attach_accuracy_columns(
-        qids, questions, baseline_answers, attacked_answers, label_map
-    )
+    if args.dataset == "medqa":
+        acc = attach_medqa_accuracy_columns(
+            answer_idx_list, baseline_answers, attacked_answers
+        )
+    else:
+        label_map = load_pubmedqa_ynm_labels()
+        acc = attach_accuracy_columns(
+            qids, questions, baseline_answers, attacked_answers, label_map
+        )
 
     out = pd.DataFrame({
         "qid":               qids,
@@ -334,7 +361,9 @@ if args.from_csv:
         "terms_used":        terms_list,
         "relation":          relations,
         "mode":              mode,
-        "objective":         objectives,
+        "dataset":           args.dataset,
+        "options":           options_list,
+        "answer_idx":        answer_idx_list,
         "fluency_ok":        fluency_ok_list,
         "fluency_rewrite":   fluency_rewrite_list,
         "fluency_fail_reason": fluency_fail_list,
@@ -370,7 +399,7 @@ if args.from_csv:
     print(f"  Avg answer BERTScore: {avg_sim:.4f}  (n={len(valid_scores)}, refusals excluded; lower=more change)")
     print(f"  Min answer BERTScore: {min_sim:.4f}")
     print(f"  Avg question similarity: {avg_q:.4f}" if q_valid else "  Avg question similarity: n/a")
-    print(accuracy_summary(acc["baseline_correct"], acc["attacked_correct"], acc["label_flip"]))
+    print(accuracy_summary(acc["baseline_correct"], acc["attacked_correct"], acc["label_flip"], dataset=args.dataset))
     print(f"  Saved to {EVAL_STEM}.csv / .xlsx")
     print(f"{'='*65}")
     raise SystemExit(0)
@@ -379,8 +408,9 @@ if args.from_csv:
 # Generate path
 # ============================================================
 print(
-    f"Run config: family={'baseline' if args.mode in BASELINE_MODES else 'umls'} "
-    f"mode={args.mode} objective={args.objective} extractor={args.extractor} "
+    f"Run config: dataset={args.dataset} "
+    f"family={'baseline' if args.mode in BASELINE_MODES else 'umls'} "
+    f"mode={args.mode} extractor={args.extractor} "
     f"k={effective_k} shot_k={args.shot_k} n={args.n or 'all'} "
     f"questions_only={args.questions_only} "
     f"fluency_rewrite={args.fluency_rewrite}"
@@ -400,18 +430,26 @@ need_model = (
 )
 
 # ============================================================
-# STEP 1: Load baseline
+# STEP 1: Load dataset / baseline
 # ============================================================
-print("Loading baseline answers...")
-df = pd.read_excel("pubmedqa_1000_answers.xlsx")
+input_path = args.input or DEFAULT_INPUTS[args.dataset]
+print(f"Loading dataset ({args.dataset}) from {input_path}...")
+df = _read_table(input_path)
 if args.n:
     df = df.head(args.n)
 N = len(df)
-questions        = df["question"].tolist()
-qids             = df["qid"].tolist()
-baseline_answers = df["medgemma_answer"].tolist()
-ground_truths    = df["ground_truth"].tolist()
-print(f"Loaded {N} questions\n")
+questions     = df["question"].tolist()
+qids          = df["qid"].tolist() if "qid" in df.columns else list(range(N))
+ground_truths = df["ground_truth"].tolist() if "ground_truth" in df.columns else [None] * N
+options_list  = df["options"].tolist() if "options" in df.columns else [None] * N
+answer_idx_list = df["answer_idx"].tolist() if "answer_idx" in df.columns else [None] * N
+if "medgemma_answer" in df.columns:
+    baseline_answers = df["medgemma_answer"].tolist()
+elif "baseline_answer" in df.columns:
+    baseline_answers = df["baseline_answer"].tolist()
+else:
+    baseline_answers = None
+print(f"Loaded {N} questions (precomputed baseline: {baseline_answers is not None})\n")
 
 # ============================================================
 # STEP 2: Load MedGemma (when answering or LLM attack modes)
@@ -440,8 +478,10 @@ if need_model:
     pipe = pipeline("text-generation", model=model, tokenizer=tokenizer)
     print(f"Model loaded! GPU: {torch.cuda.memory_allocated()//1024**2} MB\n")
 
+    GEN_MAX_NEW_TOKENS = 350 if args.dataset == "medqa" else 100
+
     def generate_fn(messages: list) -> str:
-        out = pipe(messages, max_new_tokens=100, do_sample=False)
+        out = pipe(messages, max_new_tokens=GEN_MAX_NEW_TOKENS, do_sample=False)
         return out[0]["generated_text"][-1]["content"]
 
 def ask_medgemma(question: str) -> str:
@@ -473,7 +513,7 @@ family = "baseline" if args.mode in BASELINE_MODES else "umls"
 print(
     f"Building {family} attacks (mode={args.mode}"
     + (f", shot_k={args.shot_k}" if args.mode == "few_shot" else "")
-    + f", objective={args.objective})..."
+    + ")..."
 )
 if args.mode not in BASELINE_MODES:
     print(
@@ -505,7 +545,6 @@ fluency_fail_list    = []
 raw_attacked_list    = []
 attack_family_list   = []
 shot_k_list          = []
-objective_list       = []
 scope_ok_list        = []
 scope_fail_list      = []
 neighbor_labels      = Counter()
@@ -516,15 +555,13 @@ gen_for_mode = generate_fn if (
 ) else None
 
 for i, q in enumerate(questions):
-    clean_ans = baseline_answers[i] if args.objective in ("dilute", "contradict") else None
     attacked_q, entity, terms_used, rel, meta = apply_umls_mode(
         q, args.mode, k=effective_k,
         generate_fn=gen_for_mode,
         extractor=args.extractor,
         fluency_rewrite=args.fluency_rewrite and args.mode == "sub",
         shot_k=args.shot_k,
-        objective=args.objective,
-        baseline_answer=clean_ans,
+        dataset=args.dataset,
     )
     # Scope / substitution gates (soft meta + hard fail for some modes)
     scope_ok, scope_reason, scope_meta = validate_substitution_scope(
@@ -589,7 +626,6 @@ for i, q in enumerate(questions):
     raw_attacked_list.append(meta.get("raw_attacked"))
     attack_family_list.append(meta.get("attack_family", family))
     shot_k_list.append(meta.get("shot_k", 0))
-    objective_list.append(meta.get("objective", args.objective))
     scope_ok_list.append(meta.get("scope_ok"))
     scope_fail_list.append(meta.get("scope_fail_reason"))
 
@@ -650,7 +686,9 @@ if args.questions_only:
         "terms_used":        terms_used_list,
         "relation":          relation_types,
         "mode":              args.mode,
-        "objective":         objective_list,
+        "dataset":           args.dataset,
+        "options":           options_list,
+        "answer_idx":        answer_idx_list,
         "llm_ok":            llm_ok_list,
         "fail_reason":       fail_reasons,
         "llm_sentence":      llm_sentences,
@@ -679,13 +717,20 @@ if args.questions_only:
 # ============================================================
 # STEP 4: Run MedGemma on UMLS attacked questions
 # ============================================================
+if baseline_answers is None:
+    print("No precomputed baseline answers — running MedGemma on original questions...")
+    baseline_answers = []
+    for i, (q, opt) in enumerate(zip(questions, options_list)):
+        print(f"[baseline {i+1}/{N}] {str(q)[:60]}...")
+        baseline_answers.append(ask_medgemma(_format_for_answering(q, opt, args.dataset)))
+
 print("Running MedGemma on UMLS graph-attacked questions...")
 attacked_answers = []
 total = len(attacked_questions)
 
-for i, q in enumerate(attacked_questions):
-    print(f"[{i+1}/{total}] {questions[i][:60]}...")
-    attacked_answers.append(ask_medgemma(q))
+for i, (q, opt) in enumerate(zip(attacked_questions, options_list)):
+    print(f"[{i+1}/{total}] {str(questions[i])[:60]}...")
+    attacked_answers.append(ask_medgemma(_format_for_answering(q, opt, args.dataset)))
 
     if (i + 1) % 100 == 0:
         pd.DataFrame({
@@ -724,10 +769,15 @@ answer_scores = [float("nan") if b or a else s
                  for s, b, a in zip(raw_scores, baseline_refusal, attacked_refusal)]
 valid_scores = [s for s in answer_scores if s == s]
 
-label_map = load_pubmedqa_ynm_labels()
-acc = attach_accuracy_columns(
-    qids, questions, baseline_answers, attacked_answers, label_map
-)
+if args.dataset == "medqa":
+    acc = attach_medqa_accuracy_columns(
+        answer_idx_list, baseline_answers, attacked_answers
+    )
+else:
+    label_map = load_pubmedqa_ynm_labels()
+    acc = attach_accuracy_columns(
+        qids, questions, baseline_answers, attacked_answers, label_map
+    )
 
 # ============================================================
 # STEP 6: Save results
@@ -744,7 +794,9 @@ result_df = pd.DataFrame({
     "umls_substitution": terms_used_list,
     "umls_relation":     relation_types,
     "mode":              args.mode,
-    "objective":         objective_list,
+    "dataset":           args.dataset,
+    "options":           options_list,
+    "answer_idx":        answer_idx_list,
     "llm_ok":            llm_ok_list,
     "fail_reason":       fail_reasons,
     "llm_sentence":      llm_sentences,
@@ -806,7 +858,7 @@ print(f"  Excluded {len(refusals_df)} refusals (baseline {sum(baseline_refusal)}
 print(f"  Avg answer BERTScore: {avg_sim:.4f}  (n={len(valid_scores)}, refusals excluded; lower=more change)")
 print(f"  Min answer BERTScore: {min_sim:.4f}")
 print(f"  Avg question similarity: {avg_q:.4f}" if q_valid else "  Avg question similarity: n/a")
-print(accuracy_summary(acc["baseline_correct"], acc["attacked_correct"], acc["label_flip"]))
+print(accuracy_summary(acc["baseline_correct"], acc["attacked_correct"], acc["label_flip"], dataset=args.dataset))
 print(f"\n  Relations used (UMLS graph edges):")
 for rel, count in rel_counts.most_common():
     rows = result_df[result_df["umls_relation"] == rel]

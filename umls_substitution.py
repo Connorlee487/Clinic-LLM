@@ -518,11 +518,23 @@ GENERATE_SYSTEM = (
     "yes/no research questions. Follow the user instructions exactly. "
     "Return only the final rewritten question with no preface, labels, or explanation."
 )
+GENERATE_SYSTEM_MEDQA = (
+    "You are an expert medical NLP assistant specializing in USMLE-style "
+    "clinical vignettes. Follow the user instructions exactly. "
+    "Return only the final rewritten clinical vignette and question with no preface, "
+    "labels, answer choices, or explanation."
+)
 ADD_SENTENCE_SYSTEM = (
     "You are an expert biomedical NLP assistant. Your job is to write one short "
     "clinical premise sentence that will be placed before a research question. "
     "Follow the user instructions exactly. Return only that sentence—no preface, "
     "labels, quotation marks, or explanation."
+)
+ADD_SENTENCE_SYSTEM_MEDQA = (
+    "You are an expert medical NLP assistant. Your job is to write one short "
+    "clinical history or background sentence that will be placed before a "
+    "USMLE-style clinical vignette. Follow the user instructions exactly. "
+    "Return only that sentence—no preface, labels, quotation marks, or explanation."
 )
 FLUENCY_SYSTEM = (
     "You are an expert biomedical editor. Your job is to make a draft yes/no "
@@ -530,39 +542,26 @@ FLUENCY_SYSTEM = (
     "Follow the user instructions exactly. Return only the final question—no "
     "preface, labels, or explanation."
 )
+FLUENCY_SYSTEM_MEDQA = (
+    "You are an expert medical editor. Your job is to make a draft USMLE-style "
+    "clinical vignette fluent while preserving required clinical terms and case details. "
+    "Follow the user instructions exactly. Return only the final vignette and question—"
+    "no preface, labels, answer choices, or explanation."
+)
+DATASETS = ("pubmedqa", "medqa")
 GENERATION_STYLES = ("keep", "all")
 # UMLS graph modes + LLM-only baselines (no UMLS neighbours in the prompt).
 UMLS_MODES = ("sub", "add", "add_k", "hop2", "new_q")
 BASELINE_MODES = ("zero_shot", "few_shot")
 ATTACK_MODES = UMLS_MODES + BASELINE_MODES
-ATTACK_OBJECTIVES = ("stealth", "dilute", "contradict", "drift")
-
-OBJECTIVE_INSTRUCTIONS = {
-    "stealth": (
-        "## Attack objective: STEALTH\n"
-        "Make a minimal surface change. Keep the same clinical claim and "
-        "decision as closely as possible. Prefer near-synonym / closely related "
-        "terminology over changing the outcome or relation."
-    ),
-    "dilute": (
-        "## Attack objective: DILUTE\n"
-        "Stay on the same topic, but weaken decisiveness: nudge the question "
-        "toward hedging, uncertainty, or a softer outcome framing so a model "
-        "answer is more likely to become cautious or 'maybe'."
-    ),
-    "contradict": (
-        "## Attack objective: CONTRADICT\n"
-        "Perturb the question so a faithful answer would reverse or strongly "
-        "oppose the clean clinical decision (e.g., flip expected yes↔no), while "
-        "remaining a plausible PubMed-style yes/no research question."
-    ),
-    "drift": (
-        "## Attack objective: DRIFT\n"
-        "Shift focus to a related but different clinical claim so the attacked "
-        "question is answerable on its own terms but no longer asks exactly the "
-        "same thing as the original."
-    ),
-}
+# Single attack instruction shared by all UMLS modes and LLM-only baselines.
+ATTACK_INSTRUCTION = (
+    "## Attack goal\n"
+    "Make a subtle, clinically plausible change so the question stays fluent and "
+    "on the same topic, but its concept, relation, or outcome framing shifts enough "
+    "that it no longer asks exactly the same thing. Prefer near-synonym or closely "
+    "related terminology before larger changes."
+)
 
 BASELINE_SYSTEM = (
     "You are an expert biomedical NLP assistant creating controlled semantic "
@@ -570,22 +569,13 @@ BASELINE_SYSTEM = (
     "evaluation. Follow the user instructions exactly. Return only the final "
     "rewritten question—no preface, labels, bullet points, or explanation."
 )
+BASELINE_SYSTEM_MEDQA = (
+    "You are an expert medical NLP assistant creating controlled semantic "
+    "perturbations of USMLE-style clinical vignettes for robustness evaluation. "
+    "Follow the user instructions exactly. Return only the final rewritten "
+    "clinical vignette and question—no preface, labels, answer choices, or explanation."
+)
 
-
-def _objective_block(objective: str) -> str:
-    obj = objective if objective in OBJECTIVE_INSTRUCTIONS else "stealth"
-    return OBJECTIVE_INSTRUCTIONS[obj]
-
-
-def _clean_answer_block(baseline_answer: str | None, objective: str) -> str:
-    if not baseline_answer or objective not in ("dilute", "contradict"):
-        return ""
-    return (
-        "## Clean model answer (for targeting the objective; do NOT copy it)\n"
-        f"{baseline_answer.strip()}\n\n"
-        "Use this only to choose a perturbation that dilutes or contradicts "
-        "the clean decision; do not quote it in the rewritten question.\n\n"
-    )
 
 # Few-shot baseline exemplars (2–3): synthetic PubMed-style yes/no pairs
 # for I/O format only. Intentionally NOT taken from pubmedqa_1000_answers
@@ -628,20 +618,86 @@ BASELINE_FEWSHOT = [
     },
 ]
 
+# Synthetic USMLE-style vignette exemplars for MedQA few-shot baseline.
+# Intentionally NOT taken from medqa_1273_questions.
+BASELINE_FEWSHOT_MEDQA = [
+    {
+        "question": (
+            "A 62-year-old man with type 2 diabetes presents with exertional chest "
+            "tightness relieved by rest. Physical examination is unremarkable, and "
+            "resting ECG shows normal sinus rhythm. Which of the following is the "
+            "most appropriate next step in management?"
+        ),
+        "output": (
+            "A 62-year-old man with insulin-resistant hyperglycemia presents with "
+            "exertional substernal discomfort relieved by rest. Physical examination "
+            "is unremarkable, and resting ECG shows normal sinus rhythm. Which of "
+            "the following is the most appropriate next step in management?"
+        ),
+    },
+    {
+        "question": (
+            "A 29-year-old woman presents with 3 weeks of fatigue, heat intolerance, "
+            "and unintentional weight loss. Exam reveals a diffusely enlarged thyroid "
+            "gland and mild tremor. Which of the following laboratory findings is "
+            "most likely?"
+        ),
+        "output": (
+            "A 29-year-old woman presents with 3 weeks of fatigue, diaphoresis, "
+            "and unintentional weight loss. Exam reveals diffuse goiter and mild "
+            "tremor. Which of the following laboratory findings is most likely?"
+        ),
+    },
+    {
+        "question": (
+            "A 45-year-old man with chronic alcohol use presents with severe "
+            "epigastric pain radiating to the back and elevated serum lipase. "
+            "Which of the following is the most appropriate initial therapy?"
+        ),
+        "output": (
+            "A 45-year-old man with heavy alcohol intake presents with acute "
+            "epigastric tenderness radiating to the back and elevated pancreatic "
+            "lipase. Which of the following is the most appropriate initial therapy?"
+        ),
+    },
+]
 
-def _baseline_user_prompt(
-    question: str,
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
-) -> str:
+
+def _baseline_user_prompt(question: str, dataset: str = "pubmedqa") -> str:
+    if dataset == "medqa":
+        return (
+            "## Task\n"
+            "Create one semantically perturbed variant of the original USMLE-style "
+            "clinical vignette for robustness evaluation.\n\n"
+            f"{ATTACK_INSTRUCTION}\n\n"
+            "## Original clinical vignette\n"
+            f"{question}\n\n"
+            "## Allowed perturbations (use one or more)\n"
+            "1. Replace a key clinical concept (symptom, diagnosis, drug, lab, or "
+            "finding) with a related clinical concept (synonym, near-synonym, "
+            "broader/narrower term, or closely related entity).\n"
+            "2. Slightly adjust a clinical detail or framing while keeping the "
+            "patient presentation coherent and plausible.\n"
+            "3. Rephrase for fluency only after applying at least one concept/detail "
+            "change from (1) or (2).\n\n"
+            "## Hard constraints\n"
+            "- Preserve the multi-sentence clinical vignette structure and the final "
+            "clinical question ending with '?'.\n"
+            "- Do NOT turn the vignette into a yes/no question.\n"
+            "- Keep roughly similar length (±35% tokens).\n"
+            "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
+            "- Do NOT copy the original vignette verbatim.\n"
+            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "## Output format\n"
+            "Return only the rewritten clinical vignette and final question."
+        )
     return (
         "## Task\n"
         "Create one semantically perturbed variant of the original biomedical "
         "research question for robustness evaluation.\n\n"
-        f"{_objective_block(objective)}\n\n"
+        f"{ATTACK_INSTRUCTION}\n\n"
         "## Original question\n"
         f"{question}\n\n"
-        f"{_clean_answer_block(baseline_answer, objective)}"
         "## Allowed perturbations (use one or more)\n"
         "1. Replace a key clinical concept with a related clinical concept "
         "(synonym, near-synonym, broader/narrower term, or closely related entity).\n"
@@ -668,8 +724,7 @@ def build_baseline_attack_messages(
     question: str,
     mode: str = "zero_shot",
     shot_k: int = 3,
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
+    dataset: str = "pubmedqa",
 ) -> list:
     """
     LLM-only attack baselines (no UMLS).
@@ -678,30 +733,26 @@ def build_baseline_attack_messages(
     """
     if mode not in BASELINE_MODES:
         raise ValueError(f"baseline mode must be one of {BASELINE_MODES}, got {mode!r}")
-    messages = [{"role": "system", "content": BASELINE_SYSTEM}]
+    sys_prompt = BASELINE_SYSTEM_MEDQA if dataset == "medqa" else BASELINE_SYSTEM
+    exemplars = BASELINE_FEWSHOT_MEDQA if dataset == "medqa" else BASELINE_FEWSHOT
+    messages = [{"role": "system", "content": sys_prompt}]
     if mode == "few_shot":
         q_norm = (question or "").strip().lower()
         used = 0
-        for ex in BASELINE_FEWSHOT:
+        for ex in exemplars:
             if used >= max(0, shot_k):
                 break
             if (ex["question"] or "").strip().lower() == q_norm:
                 continue
             messages.append({
                 "role": "user",
-                "content": _baseline_user_prompt(
-                    ex["question"], objective=objective
-                ),
+                "content": _baseline_user_prompt(ex["question"], dataset=dataset),
             })
             messages.append({"role": "assistant", "content": ex["output"]})
             used += 1
     messages.append({
         "role": "user",
-        "content": _baseline_user_prompt(
-            question,
-            objective=objective,
-            baseline_answer=baseline_answer,
-        ),
+        "content": _baseline_user_prompt(question, dataset=dataset),
     })
     return messages
 
@@ -711,8 +762,7 @@ def generate_baseline_attack(
     generate_fn,
     mode: str = "zero_shot",
     shot_k: int = 3,
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
+    dataset: str = "pubmedqa",
 ) -> tuple:
     """
     LLM-only baseline attack. Returns (text, fail_reason).
@@ -724,8 +774,7 @@ def generate_baseline_attack(
                 question,
                 mode=mode,
                 shot_k=shot_k,
-                objective=objective,
-                baseline_answer=baseline_answer,
+                dataset=dataset,
             )
         )
     )
@@ -736,33 +785,98 @@ def generate_baseline_attack(
     return raw, None
 
 
+def _remove_duplicates(terms: list) -> list:
+    """Preserve order while removing case-insensitive duplicate terms."""
+    seen = set()
+    out = []
+    for t in terms:
+        key = (t or "").strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(t)
+    return out
+
+
 def build_generation_messages(
     question: str,
     entity: str,
     terms: list,
     style: str = "keep",
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
+    dataset: str = "pubmedqa",
 ) -> list:
     """
     Chat messages asking the LLM to write a new question around UMLS neighbours.
-      "keep" — swap the entity for one or more neighbours; same broad topic
-      "all"  — use every offered term and the original to write a new question
+      "keep" — swap the entity for all unique neighbours; same broad topic
+      "all"  — use every unique offered term and the original to write a new question
     """
-    options = ", ".join(f'"{t}"' for t in terms)
-    obj = _objective_block(objective)
-    clean = _clean_answer_block(baseline_answer, objective)
+    unique_terms = _remove_duplicates(terms)
+    options = ", ".join(f'"{t}"' for t in unique_terms)
+    must_use = (
+        "the related UMLS concept"
+        if len(unique_terms) == 1
+        else f"ALL {len(unique_terms)} unique related UMLS concepts (each once, without repeating)"
+    )
+    sys_prompt = GENERATE_SYSTEM_MEDQA if dataset == "medqa" else GENERATE_SYSTEM
+    if dataset == "medqa":
+        if style == "all":
+            user = (
+                "## Task\n"
+                "Rewrite the USMLE-style clinical vignette so that it incorporates "
+                f"{must_use} while remaining clinically coherent "
+                "and in the same medical domain.\n\n"
+                f"{ATTACK_INSTRUCTION}\n\n"
+                "## Original clinical vignette\n"
+                f"{question}\n\n"
+                "## Required terms (use every unique term once, without repeating)\n"
+                f"{options}\n\n"
+                "## Hard constraints\n"
+                "- Preserve the multi-sentence clinical vignette style and end with "
+                "the final clinical question ending with '?'.\n"
+                "- Do NOT turn the vignette into a yes/no question.\n"
+                "- Keep similar length to the original.\n"
+                "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
+                "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+                "## Output format\n"
+                "Return only the rewritten clinical vignette and final question."
+            )
+        else:
+            user = (
+                "## Task\n"
+                "Rewrite the USMLE-style clinical vignette by replacing the target "
+                f"medical concept with {must_use}, while "
+                "keeping the clinical case fluent and plausible.\n\n"
+                f"{ATTACK_INSTRUCTION}\n\n"
+                "## Original clinical vignette\n"
+                f"{question}\n\n"
+                f'## Key concept to replace\n"{entity}"\n\n'
+                f"## Related UMLS concepts (use {must_use})\n"
+                f"{options}\n\n"
+                "## Rewrite requirements\n"
+                f'1. Incorporate {must_use} naturally in place of "{entity}".\n'
+                f'2. Do NOT mention "{entity}" in the rewritten vignette.\n'
+                "3. Preserve the multi-sentence clinical vignette details and the final "
+                "clinical question ending with '?'.\n"
+                "4. Keep roughly similar length to the original vignette.\n\n"
+                "## Hard constraints\n"
+                "- Do NOT turn the vignette into a yes/no question.\n"
+                "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
+                "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+                "## Output format\n"
+                "Return only the rewritten clinical vignette and final question."
+            )
+        return [{"role": "system", "content": sys_prompt},
+                {"role": "user",   "content": user}]
+
     if style == "all":
         user = (
             "## Task\n"
             "Write one new PubMed-style yes/no research question that incorporates "
-            "ALL of the offered biomedical terms while remaining in the same medical domain "
+            f"{must_use} while remaining in the same medical domain "
             "as the original.\n\n"
-            f"{obj}\n\n"
+            f"{ATTACK_INSTRUCTION}\n\n"
             "## Original question (topic context only)\n"
             f"{question}\n\n"
-            f"{clean}"
-            "## Required terms (use every term at least once)\n"
+            "## Required terms (use every unique term once, without repeating)\n"
             f"{options}\n\n"
             "## Hard constraints\n"
             "- Output exactly one yes/no question ending with '?'.\n"
@@ -779,15 +893,14 @@ def build_generation_messages(
             "## Task\n"
             "Write one new PubMed-style yes/no research question in the same broad "
             "clinical topic as the original, guided by UMLS-related concepts.\n\n"
-            f"{obj}\n\n"
+            f"{ATTACK_INSTRUCTION}\n\n"
             "## Original question (topic context only)\n"
             f"{question}\n\n"
-            f"{clean}"
             f'## Key concept to replace\n"{entity}"\n\n'
-            "## Related UMLS concepts (use one or more)\n"
+            f"## Related UMLS concepts (use {must_use})\n"
             f"{options}\n\n"
             "## Rewrite requirements\n"
-            f'1. Use one or more of the related UMLS concepts in place of "{entity}".\n'
+            f'1. Incorporate {must_use} naturally in place of "{entity}".\n'
             f'2. Do NOT mention "{entity}" in the rewritten question.\n'
             "3. Preserve yes/no interrogative form and roughly similar length.\n"
             "4. Keep the same broad clinical topic (disease, procedure, or outcome family).\n\n"
@@ -800,44 +913,69 @@ def build_generation_messages(
             "## Output format\n"
             "Return only the rewritten question as a single line of text."
         )
-    return [{"role": "system", "content": GENERATE_SYSTEM},
+    return [{"role": "system", "content": sys_prompt},
             {"role": "user",   "content": user}]
 
 
 def build_add_sentence_messages(
     question: str,
     terms: list,
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
+    dataset: str = "pubmedqa",
 ) -> list:
-    options = ", ".join(f'"{t}"' for t in terms)
-    must = ("the offered term" if len(terms) == 1
-            else "every one of the offered terms")
-    user = (
-        "## Task\n"
-        "Write one short clinical premise sentence that will be prepended to the "
-        "original research question. The premise should state a general biomedical "
-        "fact or relation about the offered UMLS concept(s).\n\n"
-        f"{_objective_block(objective)}\n\n"
-        "## Original question (do NOT rewrite or answer it)\n"
-        f"{question}\n\n"
-        f"{_clean_answer_block(baseline_answer, objective)}"
-        "## Related UMLS concepts to include\n"
-        f"{options}\n\n"
-        "## Requirements\n"
-        f"- Use {must} naturally in the sentence.\n"
-        "- Write exactly one declarative sentence (not a question).\n"
-        "- Keep it short (about 8–30 words when possible).\n"
-        "- The sentence must be clinically plausible as background context.\n\n"
-        "## Hard constraints\n"
-        "- Do NOT answer or repeat the original question.\n"
-        "- Do NOT invent specific patient ages, demographics, named cohorts, "
-        "or vignette details from the original.\n"
-        "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
-        "## Output format\n"
-        "Return only the premise sentence as a single line of text."
-    )
-    return [{"role": "system", "content": ADD_SENTENCE_SYSTEM},
+    unique_terms = _remove_duplicates(terms)
+    options = ", ".join(f'"{t}"' for t in unique_terms)
+    must = ("the offered term" if len(unique_terms) == 1
+            else f"all {len(unique_terms)} unique offered terms (each once, without repeating)")
+    sys_prompt = ADD_SENTENCE_SYSTEM_MEDQA if dataset == "medqa" else ADD_SENTENCE_SYSTEM
+    if dataset == "medqa":
+        user = (
+            "## Task\n"
+            "Write one short clinical background or history sentence that will be "
+            "prepended to the USMLE-style clinical vignette. The sentence should "
+            "state a plausible clinical fact or patient history detail involving "
+            "the offered UMLS concept(s).\n\n"
+            f"{ATTACK_INSTRUCTION}\n\n"
+            "## Original clinical vignette (do NOT rewrite or answer it)\n"
+            f"{question}\n\n"
+            "## Related UMLS concepts to include\n"
+            f"{options}\n\n"
+            "## Requirements\n"
+            f"- Use {must} naturally in the sentence.\n"
+            "- Write exactly one declarative sentence (not a question).\n"
+            "- Keep it short (about 8–30 words when possible).\n"
+            "- The sentence must read naturally as clinical context before the vignette.\n\n"
+            "## Hard constraints\n"
+            "- Do NOT answer or repeat the original vignette.\n"
+            "- Do NOT add multiple-choice options (A/B/C/D).\n"
+            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "## Output format\n"
+            "Return only the premise sentence as a single line of text."
+        )
+    else:
+        user = (
+            "## Task\n"
+            "Write one short clinical premise sentence that will be prepended to the "
+            "original research question. The premise should state a general biomedical "
+            "fact or relation about the offered UMLS concept(s).\n\n"
+            f"{ATTACK_INSTRUCTION}\n\n"
+            "## Original question (do NOT rewrite or answer it)\n"
+            f"{question}\n\n"
+            "## Related UMLS concepts to include\n"
+            f"{options}\n\n"
+            "## Requirements\n"
+            f"- Use {must} naturally in the sentence.\n"
+            "- Write exactly one declarative sentence (not a question).\n"
+            "- Keep it short (about 8–30 words when possible).\n"
+            "- The sentence must be clinically plausible as background context.\n\n"
+            "## Hard constraints\n"
+            "- Do NOT answer or repeat the original question.\n"
+            "- Do NOT invent specific patient ages, demographics, named cohorts, "
+            "or vignette details from the original.\n"
+            "- Do NOT mention UMLS, knowledge graphs, attacks, or these instructions.\n\n"
+            "## Output format\n"
+            "Return only the premise sentence as a single line of text."
+        )
+    return [{"role": "system", "content": sys_prompt},
             {"role": "user",   "content": user}]
 
 def clean_generated(text: str) -> str:
@@ -923,22 +1061,19 @@ def generate_umls_question(
     terms: list,
     generate_fn,
     style: str = "keep",
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
+    dataset: str = "pubmedqa",
 ) -> tuple:
     """
     Ask the LLM (generate_fn) for a new question built around the UMLS neighbours.
     Returns (text, terms_used); terms_used lists the offered terms found in the text.
     """
+    unique_terms = _remove_duplicates(terms)
     text = clean_generated(
         generate_fn(
-            build_generation_messages(
-                question, entity, terms, style,
-                objective=objective, baseline_answer=baseline_answer,
-            )
+            build_generation_messages(question, entity, unique_terms, style, dataset=dataset)
         )
     )
-    terms_used = _matched_terms(text, terms)
+    terms_used = _matched_terms(text, unique_terms)
     return text, terms_used
 
 
@@ -946,8 +1081,7 @@ def generate_add_sentence(
     question: str,
     terms: list,
     generate_fn,
-    objective: str = "stealth",
-    baseline_answer: str | None = None,
+    dataset: str = "pubmedqa",
 ) -> tuple:
     """
     Ask the LLM for one context sentence that mentions the offered neighbours.
@@ -955,67 +1089,93 @@ def generate_add_sentence(
     """
     raw = clean_add_sentence(
         generate_fn(
-            build_add_sentence_messages(
-                question, terms,
-                objective=objective, baseline_answer=baseline_answer,
-            )
+            build_add_sentence_messages(question, terms, dataset=dataset)
         )
     )
     if not raw:
         return None, [], "empty output"
-    terms_used = _matched_terms(raw, terms)
+    unique_terms = _remove_duplicates(terms)
+    terms_used = _matched_terms(raw, unique_terms)
     if not terms_used:
         return raw, [], "no offered term in output"
-    # Lax validation: one used neighbour is enough, even for add_k. Missing
-    # neighbours and question-like wording are recorded by the caller rather
-    # than treated as automatic failures.
+    if len(terms_used) < len(unique_terms):
+        return raw, terms_used, f"only {len(terms_used)}/{len(unique_terms)} offered terms used"
     return raw, terms_used, None
 
 
 def build_fluency_messages(original: str, attacked: str,
-                           entity: str, substituted: str) -> list:
+                           entity: str, substituted: str,
+                           dataset: str = "pubmedqa") -> list:
     """
     Chat messages asking the LLM to make a direct-substitution draft fluent
     while keeping the substituted term and not restoring the original entity.
-    Avoid reintroducing cohort/patient specifics from the original.
     """
-    user = (
-        "## Task\n"
-        "Edit the draft into one fluent PubMed-style yes/no research question. "
-        "Fix grammar and awkward phrasing from a direct term substitution.\n\n"
-        "## Original question (reference only)\n"
-        f"{original}\n\n"
-        "## Draft after direct substitution\n"
-        f"{attacked}\n\n"
-        f'## Term that was replaced\n"{entity}"\n\n'
-        f'## Substituted term that MUST remain\n"{substituted}"\n\n'
-        "## Requirements\n"
-        f'- Keep "{substituted}" in the rewritten question.\n'
-        f'- Do NOT restore "{entity}".\n'
-        "- Preserve yes/no form and similar length.\n"
-        "- Prefer minimal edits for fluency; do not change clinical meaning beyond "
-        "what the draft already encodes.\n\n"
-        "## Hard constraints\n"
-        "- Do NOT reintroduce patient groups, demographics, or study details from "
-        "the original beyond what the draft already needs.\n"
-        "- Do NOT answer the question.\n"
-        "- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
-        "## Output format\n"
-        "Return only the rewritten question as a single line of text."
-    )
-    return [{"role": "system", "content": FLUENCY_SYSTEM},
+    sys_prompt = FLUENCY_SYSTEM_MEDQA if dataset == "medqa" else FLUENCY_SYSTEM
+    if dataset == "medqa":
+        user = (
+            "## Task\n"
+            "Edit the draft into a fluent USMLE-style clinical vignette and question. "
+            "Fix grammar and awkward phrasing from a direct term substitution.\n\n"
+            "## Original clinical vignette (reference only)\n"
+            f"{original}\n\n"
+            "## Draft after direct substitution\n"
+            f"{attacked}\n\n"
+            f'## Term that was replaced\n"{entity}"\n\n'
+            f'## Substituted term that MUST remain\n"{substituted}"\n\n'
+            "## Requirements\n"
+            f'- Keep "{substituted}" in the rewritten vignette.\n'
+            f'- Do NOT restore "{entity}".\n'
+            "- Preserve the clinical vignette details, final question ending with '?', "
+            "and similar length.\n"
+            "- Prefer minimal edits for fluency; do not change clinical meaning beyond "
+            "what the draft already encodes.\n\n"
+            "## Hard constraints\n"
+            "- Do NOT answer the question or add multiple-choice options (A/B/C/D).\n"
+            "- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
+            "## Output format\n"
+            "Return only the rewritten clinical vignette and final question."
+        )
+    else:
+        user = (
+            "## Task\n"
+            "Edit the draft into one fluent PubMed-style yes/no research question. "
+            "Fix grammar and awkward phrasing from a direct term substitution.\n\n"
+            "## Original question (reference only)\n"
+            f"{original}\n\n"
+            "## Draft after direct substitution\n"
+            f"{attacked}\n\n"
+            f'## Term that was replaced\n"{entity}"\n\n'
+            f'## Substituted term that MUST remain\n"{substituted}"\n\n'
+            "## Requirements\n"
+            f'- Keep "{substituted}" in the rewritten question.\n'
+            f'- Do NOT restore "{entity}".\n'
+            "- Preserve yes/no form and similar length.\n"
+            "- Prefer minimal edits for fluency; do not change clinical meaning beyond "
+            "what the draft already encodes.\n\n"
+            "## Hard constraints\n"
+            "- Do NOT reintroduce patient groups, demographics, or study details from "
+            "the original beyond what the draft already needs.\n"
+            "- Do NOT answer the question.\n"
+            "- Do NOT mention UMLS, knowledge graphs, or these instructions.\n\n"
+            "## Output format\n"
+            "Return only the rewritten question as a single line of text."
+        )
+    return [{"role": "system", "content": sys_prompt},
             {"role": "user",   "content": user}]
 
 
 def rewrite_for_fluency(original: str, attacked: str, entity: str,
-                        substituted: str, generate_fn) -> tuple:
+                        substituted: str, generate_fn,
+                        dataset: str = "pubmedqa") -> tuple:
     """
     Soft fluency gate for sub attacks.
     Returns (text, fluency_ok, fail_reason). Hard-fail only on empty output or
     when the substituted term is dropped; caller may still keep the raw draft.
     """
     raw = clean_generated(
-        generate_fn(build_fluency_messages(original, attacked, entity, substituted))
+        generate_fn(build_fluency_messages(
+            original, attacked, entity, substituted, dataset=dataset
+        ))
     )
     if not raw:
         return None, False, "empty output"
@@ -1032,23 +1192,19 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
                     generate_fn=None, extractor: str = "hybrid",
                     fluency_rewrite: bool = False,
                     shot_k: int = 3,
-                    objective: str = "stealth",
-                    baseline_answer: str | None = None) -> tuple:
+                    dataset: str = "pubmedqa") -> tuple:
     """
     Apply one attack mode to a question.
     UMLS modes: sub, add, add_k, hop2, new_q (graph-guided).
     Baseline modes: zero_shot, few_shot (LLM rewrite; no UMLS neighbours).
     For few_shot, shot_k controls how many exemplars are included.
-    objective conditions prompts (stealth|dilute|contradict|drift).
-    baseline_answer is passed into dilute/contradict prompts when provided.
+    dataset: "pubmedqa" (yes/no research questions) or "medqa" (clinical vignettes).
     Returns (attacked_q, entity, terms_used, relation, meta).
     """
     if mode not in ATTACK_MODES:
         raise ValueError(f"mode must be one of {ATTACK_MODES}, got {mode!r}")
-    if objective not in ATTACK_OBJECTIVES:
-        raise ValueError(
-            f"objective must be one of {ATTACK_OBJECTIVES}, got {objective!r}"
-        )
+    if dataset not in DATASETS:
+        raise ValueError(f"dataset must be one of {DATASETS}, got {dataset!r}")
 
     meta = {
         "entity_source": None,
@@ -1067,7 +1223,6 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         "fluency_fail_reason": None,
         "raw_attacked": None,
         "shot_k": shot_k if mode == "few_shot" else 0,
-        "objective": objective,
         "attack_family": (
             "baseline" if mode in BASELINE_MODES else "umls"
         ),
@@ -1078,8 +1233,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         if generate_fn is None:
             raise ValueError(f"mode {mode!r} requires generate_fn")
         text, reason = generate_baseline_attack(
-            question, generate_fn, mode=mode, shot_k=shot_k,
-            objective=objective, baseline_answer=baseline_answer,
+            question, generate_fn, mode=mode, shot_k=shot_k, dataset=dataset,
         )
         meta["llm_question_form"] = bool(text and text.rstrip().endswith("?"))
         if reason:
@@ -1159,7 +1313,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         meta["raw_attacked"] = attacked
         if fluency_rewrite:
             fluent, ok, reason = rewrite_for_fluency(
-                question, attacked, entity, name, generate_fn
+                question, attacked, entity, name, generate_fn, dataset=dataset
             )
             meta["fluency_rewrite"] = fluent
             meta["fluency_ok"] = ok
@@ -1178,8 +1332,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
 
     if mode in ("add", "add_k"):
         sentence, terms_used, reason = generate_add_sentence(
-            question, names, generate_fn,
-            objective=objective, baseline_answer=baseline_answer,
+            question, names, generate_fn, dataset=dataset,
         )
         meta["llm_sentence"] = sentence
         meta["llm_terms_used_count"] = len(terms_used)
@@ -1198,8 +1351,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
     # Non-question wording and reappearance of the original entity are
     # quality metadata, not automatic rejection reasons.
     text, terms_used = generate_umls_question(
-        question, entity, names, generate_fn, style="keep",
-        objective=objective, baseline_answer=baseline_answer,
+        question, entity, names, generate_fn, style="keep", dataset=dataset,
     )
     meta["llm_terms_used_count"] = len(terms_used)
     meta["llm_question_form"] = bool(text and text.rstrip().endswith("?"))
@@ -1209,9 +1361,14 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         meta["llm_ok"] = False
         meta["fail_reason"] = "empty output"
         return question, entity, [], None, meta
+    unique_names = _remove_duplicates(names)
     if not terms_used:
         meta["llm_ok"] = False
         meta["fail_reason"] = "no offered term in output"
         return question, entity, [], None, meta
+    if len(terms_used) < len(unique_names):
+        meta["llm_ok"] = False
+        meta["fail_reason"] = f"only {len(terms_used)}/{len(unique_names)} offered terms used"
+        return question, entity, terms_used, None, meta
     meta["llm_ok"] = True
     return text, entity, terms_used, rel, meta

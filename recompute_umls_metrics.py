@@ -156,8 +156,6 @@ def summarize(path: str) -> dict:
     }
     if "question_similarity" in df.columns:
         row["avg_question_similarity"] = round(df["question_similarity"].mean(), 4)
-    if "objective" in df.columns and df["objective"].notna().any():
-        row["objective"] = str(df["objective"].dropna().iloc[0])
     if "baseline_correct" in df.columns:
         ba, bn = _acc("baseline_correct")
         aa, an = _acc("attacked_correct")

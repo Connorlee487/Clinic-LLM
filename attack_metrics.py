@@ -308,7 +308,62 @@ def attach_accuracy_columns(
     }
 
 
-def accuracy_summary(baseline_correct: list, attacked_correct: list, label_flip: list) -> str:
+_MEDQA_LEADING_RE = re.compile(
+    r"^\s*(?:the\s+(?:correct\s+)?answer\s+is\s+|answer\s*[:\-]\s*|option\s+)?"
+    r"\(?([A-D])\)?(?:\s*[:.\)\-]|\s|$)",
+    re.IGNORECASE,
+)
+_MEDQA_ANYWHERE_RE = re.compile(
+    r"\b(?:answer|option|choice)\s*(?:is\s*)?\(?([A-D])\)?\b",
+    re.IGNORECASE,
+)
+
+
+def extract_medqa_label(answer: str) -> Optional[str]:
+    """Extract predicted MCQ option letter (A/B/C/D) from a free-text answer."""
+    if not answer or not isinstance(answer, str):
+        return None
+    text = answer.strip()
+    m = _MEDQA_LEADING_RE.match(text)
+    if m:
+        return m.group(1).upper()
+    m = _MEDQA_ANYWHERE_RE.search(text)
+    if m:
+        return m.group(1).upper()
+    return None
+
+
+def attach_medqa_accuracy_columns(
+    answer_indices: list,
+    baseline_answers: list,
+    attacked_answers: list,
+) -> dict:
+    """Build MCQ accuracy column lists for a MedQA eval DataFrame."""
+    gold = [
+        str(g).strip().upper() if g is not None and str(g).strip().upper() in ("A", "B", "C", "D") else None
+        for g in answer_indices
+    ]
+    base_labs = [extract_medqa_label(a) for a in baseline_answers]
+    att_labs = [extract_medqa_label(a) for a in attacked_answers]
+    base_ok = [score_label_accuracy(p, g) for p, g in zip(base_labs, gold)]
+    att_ok = [score_label_accuracy(p, g) for p, g in zip(att_labs, gold)]
+    flips = [label_flip(b, a) for b, a in zip(base_labs, att_labs)]
+    return {
+        "gold_label": gold,
+        "baseline_label": base_labs,
+        "attacked_label": att_labs,
+        "baseline_correct": base_ok,
+        "attacked_correct": att_ok,
+        "label_flip": flips,
+    }
+
+
+def accuracy_summary(
+    baseline_correct: list,
+    attacked_correct: list,
+    label_flip: list,
+    dataset: str = "pubmedqa",
+) -> str:
     def _rate(vals):
         known = [v for v in vals if v is not None]
         if not known:
@@ -320,8 +375,9 @@ def accuracy_summary(baseline_correct: list, attacked_correct: list, label_flip:
         f"{sum(1 for v in flips if v) / len(flips):.3f} (n={len(flips)})"
         if flips else "n/a"
     )
+    tag = "MCQ A-D" if dataset == "medqa" else "yes/no/maybe"
     return (
-        f"  Baseline accuracy (yes/no/maybe): {_rate(baseline_correct)}\n"
-        f"  Attacked accuracy (yes/no/maybe): {_rate(attacked_correct)}\n"
+        f"  Baseline accuracy ({tag}): {_rate(baseline_correct)}\n"
+        f"  Attacked accuracy ({tag}): {_rate(attacked_correct)}\n"
         f"  Label flip rate:                 {flip_s}"
     )

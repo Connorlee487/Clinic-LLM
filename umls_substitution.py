@@ -812,9 +812,9 @@ def build_generation_messages(
     unique_terms = _remove_duplicates(terms)
     options = ", ".join(f'"{t}"' for t in unique_terms)
     must_use = (
-        "the related UMLS concept"
+        "the related UMLS concept (exact phrase)"
         if len(unique_terms) == 1
-        else f"ALL {len(unique_terms)} unique related UMLS concepts (each once, without repeating)"
+        else f"as many of the {len(unique_terms)} unique related UMLS concepts as possible — ideally ALL {len(unique_terms)} (each exact phrase once, without repeating)"
     )
     sys_prompt = GENERATE_SYSTEM_MEDQA if dataset == "medqa" else GENERATE_SYSTEM
     if dataset == "medqa":
@@ -924,8 +924,11 @@ def build_add_sentence_messages(
 ) -> list:
     unique_terms = _remove_duplicates(terms)
     options = ", ".join(f'"{t}"' for t in unique_terms)
-    must = ("the offered term" if len(unique_terms) == 1
-            else f"all {len(unique_terms)} unique offered terms (each once, without repeating)")
+    must = (
+        "the offered term (exact phrase)"
+        if len(unique_terms) == 1
+        else f"as many of the {len(unique_terms)} unique offered terms as possible — ideally ALL {len(unique_terms)} (each exact phrase once, without repeating)"
+    )
     sys_prompt = ADD_SENTENCE_SYSTEM_MEDQA if dataset == "medqa" else ADD_SENTENCE_SYSTEM
     if dataset == "medqa":
         user = (
@@ -1098,8 +1101,8 @@ def generate_add_sentence(
     terms_used = _matched_terms(raw, unique_terms)
     if not terms_used:
         return raw, [], "no offered term in output"
-    if len(terms_used) < len(unique_terms):
-        return raw, terms_used, f"only {len(terms_used)}/{len(unique_terms)} offered terms used"
+    # Keep outputs that incorporate >=1 unique UMLS neighbour; llm_terms_used_count
+    # records how many of the offered terms were included.
     return raw, terms_used, None
 
 
@@ -1361,14 +1364,9 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         meta["llm_ok"] = False
         meta["fail_reason"] = "empty output"
         return question, entity, [], None, meta
-    unique_names = _remove_duplicates(names)
     if not terms_used:
         meta["llm_ok"] = False
         meta["fail_reason"] = "no offered term in output"
         return question, entity, [], None, meta
-    if len(terms_used) < len(unique_names):
-        meta["llm_ok"] = False
-        meta["fail_reason"] = f"only {len(terms_used)}/{len(unique_names)} offered terms used"
-        return question, entity, terms_used, None, meta
     meta["llm_ok"] = True
     return text, entity, terms_used, rel, meta

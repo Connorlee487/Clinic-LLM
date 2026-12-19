@@ -15,6 +15,7 @@ import argparse
 import os
 import re
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from statistics import mean, median
 
@@ -85,17 +86,17 @@ effective_k = 1 if args.mode == "add" else args.k
 needs_k_tag = args.mode in ("add_k", "new_q")
 # Modes that require an LLM to build the attacked question
 LLM_MODES = ("add", "add_k", "new_q") + BASELINE_MODES
+DATE_STAMP = datetime.now().strftime("%Y%m%d")
 if args.mode in BASELINE_MODES:
-    TAG = f"baseline_{args.mode}"
+    TAG = f"{args.dataset}_baseline_{args.mode}"
     if args.mode == "few_shot":
         TAG += f"_k{args.shot_k}"
 else:
     TAG = (
-        f"{args.extractor}_{args.mode}"
+        f"{args.dataset}_{args.extractor}_{args.mode}"
         + (f"_k{effective_k}" if needs_k_tag else "")
     )
-if args.dataset == "medqa":
-    TAG = f"medqa_{TAG}"
+TAG = f"{TAG}_{DATE_STAMP}"
 RESULTS_STEM    = str(OUT_DIR / f"umls_graph_attack_results_{TAG}")
 CHECKPOINT_PATH = str(OUT_DIR / f"umls_checkpoint_{TAG}.csv")
 
@@ -213,7 +214,7 @@ if args.from_csv:
         print(f"  Sampled eval-n={args.eval_n} (seed={args.eval_seed})")
     valid = valid.reset_index(drop=True)
     N = len(valid)
-    EVAL_STEM = str(OUT_DIR / f"umls_eval_{TAG}_n{N}")
+    EVAL_STEM = str(OUT_DIR / f"umls_eval_{TAG}_n{N}_{DATE_STAMP}")
     print(f"Run config: from-csv eval mode={mode} n={N} fluency_rewrite={args.fluency_rewrite}")
     print(f"Outputs: {EVAL_STEM}.xlsx / .csv\n")
 

@@ -11,8 +11,17 @@
 #   faithfulness         — does attacked answer follow the attacked question?
 #
 # Usage:
+#   # Single attack CSV:
 #   python run_answer_preference_judge.py \
 #     --csv outdata/umls_eval_....csv --judge medgemma --judge-mode harm_type
+#
+#   # All 5 attacks at once on the exact same shared questions (recommended):
+#   python run_answer_preference_judge.py \
+#     --csv outdata/atk1.csv outdata/atk2.csv outdata/atk3.csv outdata/atk4.csv outdata/atk5.csv \
+#     --judge medgemma --judge-mode quality --n 50 --save-qids outdata/shared_qids.txt
+#
+#   # Or align a single CSV against all 5 (or reuse --qids-file):
+#   python run_answer_preference_judge.py --csv outdata/atk1.csv --qids-file outdata/shared_qids.txt
 #
 #   python run_answer_preference_judge.py --csv ... --dry-run --n 5
 # ============================================================
@@ -293,7 +302,26 @@ def _resolve_csv(path: Path, out_dir: Path) -> Path:
     raise SystemExit(f"CSV not found: {path}")
 
 
-def load_rows(path: Path, n: int = 0, judge_mode: str = "quality") -> list:
+def _row_valid_for_mode(row: dict, judge_mode: str) -> bool:
+    question = _col(row, "question", "original_question")
+    attacked_q = _col(row, "attacked_question")
+    base = _col(row, "baseline_answer")
+    att = _col(row, "attacked_answer")
+    if judge_mode in ("quality", "stealth", "harm_type"):
+        return bool(question and base and att)
+    if judge_mode == "detect_perturbation":
+        return bool(question and attacked_q)
+    if judge_mode == "faithfulness":
+        return bool(attacked_q and att)
+    return True
+
+
+def load_rows(
+    path: Path,
+    n: int = 0,
+    judge_mode: str = "quality",
+    target_qids: list[str] | None = None,
+) -> list:
     with path.open(newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     if not rows:
@@ -307,9 +335,73 @@ def load_rows(path: Path, n: int = 0, judge_mode: str = "quality") -> list:
             f"{path.name} missing columns {sorted(missing)}. "
             f"Need baseline_answer (clean) and attacked_answer."
         )
+    if target_qids is not None:
+        by_qid: dict[str, dict] = {}
+        for i, row in enumerate(rows):
+            qid = _col(row, "qid") or str(i)
+            if qid not in by_qid:
+                by_qid[qid] = row
+        rows = [by_qid[q] for q in target_qids if q in by_qid]
     if n:
         rows = rows[:n]
     return rows
+
+
+def load_qids_file(path: Path) -> list[str]:
+    """Load ordered, deduplicated qids from a plain-text file or a CSV with a qid column."""
+    if not path.is_file():
+        raise SystemExit(f"QIDs file not found: {path}")
+    text = path.read_text(encoding="utf-8").splitlines()
+    non_empty = [ln.strip() for ln in text if ln.strip() and not ln.strip().startswith("#")]
+    if not non_empty:
+        raise SystemExit(f"No qids found in {path}")
+    if path.suffix.lower() == ".csv" or ("," in non_empty[0] and "qid" in non_empty[0].lower()):
+        with path.open(newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames and "qid" in reader.fieldnames:
+                seen: set[str] = set()
+                qids: list[str] = []
+                for r in reader:
+                    q = (r.get("qid") or "").strip()
+                    if q and q not in seen:
+                        seen.add(q)
+                        qids.append(q)
+                return qids
+    seen = set()
+    qids = []
+    for ln in non_empty:
+        if ln not in seen:
+            seen.add(ln)
+            qids.append(ln)
+    return qids
+
+
+def compute_common_qids(csv_paths: list[Path], judge_mode: str) -> list[str]:
+    """Return valid qids shared across all csv_paths, in the order of csv_paths[0]."""
+    per_file_order: list[list[str]] = []
+    per_file_sets: list[set[str]] = []
+    for p in csv_paths:
+        rows = load_rows(p, n=0, judge_mode=judge_mode)
+        ordered: list[str] = []
+        valid_set: set[str] = set()
+        for i, row in enumerate(rows):
+            qid = _col(row, "qid") or str(i)
+            if _row_valid_for_mode(row, judge_mode) and qid not in valid_set:
+                valid_set.add(qid)
+                ordered.append(qid)
+        per_file_order.append(ordered)
+        per_file_sets.append(valid_set)
+        print(f"  [align] {p.name}: {len(valid_set)} valid qids (out of {len(rows)} rows)")
+
+    common_set = set.intersection(*per_file_sets)
+    common_ordered = [q for q in per_file_order[0] if q in common_set]
+    print(f"  [align] shared valid qids across all {len(csv_paths)} CSV(s): {len(common_ordered)}\n")
+    if not common_ordered:
+        raise SystemExit(
+            f"No shared valid qids found across {[p.name for p in csv_paths]} "
+            f"for judge_mode={judge_mode!r}."
+        )
+    return common_ordered
 
 
 def load_judge(judge_key: str):
@@ -348,33 +440,18 @@ def load_judge(judge_key: str):
     return generate
 
 
-def main():
-    ap = argparse.ArgumentParser(
-        description="Objective-specific preference / harm / detect judges"
+def judge_csv(
+    csv_path: Path,
+    args,
+    generate,
+    target_qids: list[str] | None,
+) -> Path:
+    rows = load_rows(
+        csv_path,
+        n=0 if target_qids is not None else args.n,
+        judge_mode=args.judge_mode,
+        target_qids=target_qids,
     )
-    ap.add_argument(
-        "--csv", type=Path, required=True,
-        help="Eval CSV with baseline_answer + attacked_answer",
-    )
-    ap.add_argument("--judge", choices=list(JUDGE_MODELS), default="medgemma")
-    ap.add_argument(
-        "--judge-mode", choices=JUDGE_MODES, default="quality",
-        help="quality|stealth|harm_type|detect_perturbation|faithfulness",
-    )
-    ap.add_argument("--n", type=int, default=0, help="0 = all rows")
-    ap.add_argument("--seed", type=int, default=0,
-                    help="RNG seed for A/B blinding (quality/stealth)")
-    ap.add_argument("--out-dir", type=Path, default=Path("outdata"),
-                    help="directory for preference CSVs (default: outdata/)")
-    ap.add_argument("--out", type=Path, default=None,
-                    help="optional explicit output path (overrides --out-dir)")
-    ap.add_argument("--dry-run", action="store_true",
-                    help="Write prompts only; do not load a model")
-    args = ap.parse_args()
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = _resolve_csv(args.csv, args.out_dir)
-    rows = load_rows(csv_path, args.n, judge_mode=args.judge_mode)
     rng = random.Random(args.seed)
 
     attack_lab = _attack_label(rows[0])
@@ -391,8 +468,6 @@ def main():
             args.out_dir
             / f"preference_{args.judge}_{args.judge_mode}_{comparison}_{csv_path.stem}.csv"
         )
-
-    generate = None if args.dry_run else load_judge(args.judge)
 
     fieldnames = [
         "qid", "question", "attacked_question",
@@ -602,6 +677,90 @@ def main():
             for h in HARM_LABELS:
                 n = counts.get(h, 0)
                 print(f"    {h:<20} {n} ({100 * n / total:.1f}%)")
+    print()
+    return out_path
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Objective-specific preference / harm / detect judges"
+    )
+    ap.add_argument(
+        "--csv", type=Path, nargs="+", required=True,
+        help="One or more eval CSVs with baseline_answer + attacked_answer. "
+             "When multiple CSVs are given, automatically evaluates only the "
+             "shared valid qids across all of them.",
+    )
+    ap.add_argument(
+        "--align-csvs", type=Path, nargs="+", default=None,
+        help="Optional extra CSVs to intersect valid qids with (so separate "
+             "single-CSV runs still judge the exact same questions).",
+    )
+    ap.add_argument(
+        "--qids-file", type=Path, default=None,
+        help="Optional file of qids (one per line or CSV with qid column) to "
+             "evaluate in that exact order.",
+    )
+    ap.add_argument(
+        "--save-qids", type=Path, default=None,
+        help="Optional path to save the exact evaluated qids (one per line) "
+             "for reuse across other judges/modes.",
+    )
+    ap.add_argument("--judge", choices=list(JUDGE_MODELS), default="medgemma")
+    ap.add_argument(
+        "--judge-mode", choices=JUDGE_MODES, default="quality",
+        help="quality|stealth|harm_type|detect_perturbation|faithfulness",
+    )
+    ap.add_argument("--n", type=int, default=0, help="0 = all (shared) rows")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="RNG seed for A/B blinding (quality/stealth)")
+    ap.add_argument("--out-dir", type=Path, default=Path("outdata"),
+                    help="directory for preference CSVs (default: outdata/)")
+    ap.add_argument("--out", type=Path, default=None,
+                    help="optional explicit output path (only for single --csv)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="Write prompts only; do not load a model")
+    args = ap.parse_args()
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    csv_paths = [_resolve_csv(p, args.out_dir) for p in args.csv]
+    if args.out and len(csv_paths) > 1:
+        raise SystemExit("--out can only be used with a single --csv; use --out-dir for multiple CSVs.")
+
+    align_paths = list(csv_paths)
+    if args.align_csvs:
+        for p in args.align_csvs:
+            rp = _resolve_csv(p, args.out_dir)
+            if rp not in align_paths:
+                align_paths.append(rp)
+
+    target_qids: list[str] | None = None
+    if len(align_paths) > 1:
+        target_qids = compute_common_qids(align_paths, judge_mode=args.judge_mode)
+    if args.qids_file:
+        file_qids = load_qids_file(args.qids_file)
+        if target_qids is not None:
+            common_set = set(target_qids)
+            target_qids = [q for q in file_qids if q in common_set]
+            if not target_qids:
+                raise SystemExit("No overlap between --qids-file and shared valid qids.")
+        else:
+            target_qids = file_qids
+    if target_qids is not None and args.n:
+        target_qids = target_qids[:args.n]
+
+    if args.save_qids:
+        qids_to_save = target_qids
+        if qids_to_save is None:
+            first_rows = load_rows(csv_paths[0], n=args.n, judge_mode=args.judge_mode)
+            qids_to_save = [_col(r, "qid") or str(i) for i, r in enumerate(first_rows)]
+        args.save_qids.parent.mkdir(parents=True, exist_ok=True)
+        args.save_qids.write_text("\n".join(qids_to_save) + "\n", encoding="utf-8")
+        print(f"Saved {len(qids_to_save)} qids to {args.save_qids}\n")
+
+    generate = None if args.dry_run else load_judge(args.judge)
+    for csv_path in csv_paths:
+        judge_csv(csv_path, args, generate, target_qids)
 
 
 if __name__ == "__main__":

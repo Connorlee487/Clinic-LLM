@@ -268,6 +268,11 @@ def main():
         default=None,
         help="Optional CSV of per-file summary stats (default: <dir>/preference_stats.csv)",
     )
+    ap.add_argument(
+        "--common-qids-only",
+        action="store_true",
+        help="Restrict summary stats to qids shared across all input files",
+    )
     args = ap.parse_args()
 
     if args.out is None:
@@ -307,10 +312,33 @@ def main():
             f"No preference judge result CSVs found in {args.dir.resolve()}"
         )
 
+    loaded: list[tuple[Path, list[dict]]] = [
+        (path, load_preference_csv(path)) for path in paths
+    ]
+    qid_sets = [
+        {(r.get("qid") or "").strip() for r in rows if (r.get("qid") or "").strip()}
+        for _p, rows in loaded
+    ]
+    common_qids = set.intersection(*qid_sets) if qid_sets and all(qid_sets) else set()
+    all_same_qids = bool(qid_sets) and all(qs == qid_sets[0] for qs in qid_sets)
+    if len(loaded) > 1:
+        if all_same_qids:
+            print(f"QID alignment: EXACT MATCH ({len(common_qids)} shared qids across {len(loaded)} files)")
+        else:
+            counts_str = ", ".join(f"{p.name}={len(qs)}" for (p, _), qs in zip(loaded, qid_sets))
+            print(f"QID alignment: MISMATCH (common={len(common_qids)}; {counts_str})")
+        if args.common_qids_only:
+            if not common_qids:
+                raise SystemExit("--common-qids-only set, but no shared qids across files.")
+            loaded = [
+                (p, [r for r in rows if (r.get("qid") or "").strip() in common_qids])
+                for p, rows in loaded
+            ]
+            print(f"Filtered to {len(common_qids)} common qids per file.")
+
     stats = []
     all_rows: list[tuple[Path, dict]] = []
-    for path in paths:
-        rows = load_preference_csv(path)
+    for path, rows in loaded:
         stats.append(file_stats(path, rows))
         all_rows.extend((path, r) for r in rows)
 

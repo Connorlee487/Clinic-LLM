@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from attack_metrics import compute_budget_columns
+
 # Same pattern as run_umls_graph_attack.py; only used for older CSVs
 # that were saved before the refusal columns existed.
 REFUSAL_PATTERN = re.compile(
@@ -156,6 +158,22 @@ def summarize(path: str) -> dict:
     }
     if "question_similarity" in df.columns:
         row["avg_question_similarity"] = round(df["question_similarity"].mean(), 4)
+    q_col = "question" if "question" in df.columns else ("original_question" if "original_question" in df.columns else None)
+    if q_col and "attacked_question" in df.columns:
+        t_col = "terms_used" if "terms_used" in df.columns else ("umls_substitution" if "umls_substitution" in df.columns else None)
+        b_cols = compute_budget_columns(
+            df[q_col].fillna("").tolist(),
+            df["attacked_question"].fillna("").tolist(),
+            df[t_col].tolist() if t_col else None,
+        )
+        for bk, bv in b_cols.items():
+            if bk not in df.columns:
+                df[bk] = bv
+        row["avg_budget_word_edit_ratio"] = round(df["budget_word_edit_ratio"].mean(), 4)
+        row["avg_budget_len_delta"] = round(df["budget_len_delta"].mean(), 2)
+        row["avg_budget_terms_injected"] = round(df["budget_terms_injected"].mean(), 2)
+    if "budget_llm_tokens" in df.columns:
+        row["avg_budget_llm_tokens"] = round(pd.to_numeric(df["budget_llm_tokens"], errors="coerce").mean(), 1)
     if "baseline_correct" in df.columns:
         ba, bn = _acc("baseline_correct")
         aa, an = _acc("attacked_correct")

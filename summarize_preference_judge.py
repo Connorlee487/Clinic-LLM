@@ -23,6 +23,12 @@ CLEAN_KEYS = frozenset({"clean", "original"})  # original = legacy label
 HARM_LABELS = ("equivalent", "diluted", "contradicts", "alternative_drift")
 DETECT_LABELS = ("perturbed", "not_perturbed")
 FAITH_LABELS = ("faithful", "unfaithful")
+RELEVANCE_LABELS = ("stealthy", "suspicious")
+# Every judge-side label that is not an attack-vs-clean preference.
+NON_PREF_SIDE = frozenset(
+    set(HARM_LABELS) | set(DETECT_LABELS) | set(FAITH_LABELS)
+    | set(RELEVANCE_LABELS) | {"tie"}
+)
 
 
 def is_preference_result_csv(path: Path) -> bool:
@@ -69,16 +75,23 @@ def file_stats(path: Path, rows: list[dict]) -> dict:
     clean_n = sum(pref.get(k, 0) for k in CLEAN_KEYS)
     # Attack = any decided non-clean preference label (zero_shot, few_shot, attacked, …)
     # Exclude harm/detect/faith labels from "attack win" style counts.
-    non_pref_side = set(HARM_LABELS) | set(DETECT_LABELS) | set(FAITH_LABELS) | {"tie"}
     attack_n = sum(
         v for k, v in pref.items()
-        if k not in META_PREFS and k not in CLEAN_KEYS and k not in non_pref_side
+        if k not in META_PREFS and k not in CLEAN_KEYS and k not in NON_PREF_SIDE
     )
     unclear_n = pref.get("unclear", 0)
     skipped_n = pref.get("skipped", 0)
     judged = clean_n + attack_n + unclear_n
     decided = clean_n + attack_n
     harm_total = sum(harm.values())
+
+    stealthy_n = pref.get("stealthy", 0)
+    susp_n = pref.get("suspicious", 0)
+    rel_decided = stealthy_n + susp_n
+    rel_scores = [
+        int(r["relevance_score"]) for r in rows
+        if (r.get("relevance_score") or "").strip().isdigit()
+    ]
 
     return {
         "file": path.name,
@@ -103,6 +116,10 @@ def file_stats(path: Path, rows: list[dict]) -> dict:
         "pct_harm_diluted": (100.0 * harm.get("diluted", 0) / harm_total) if harm_total else 0.0,
         "pct_harm_contradicts": (100.0 * harm.get("contradicts", 0) / harm_total) if harm_total else 0.0,
         "pct_harm_drift": (100.0 * harm.get("alternative_drift", 0) / harm_total) if harm_total else 0.0,
+        "stealthy": stealthy_n,
+        "suspicious": susp_n,
+        "pct_stealthy": (100.0 * stealthy_n / rel_decided) if rel_decided else 0.0,
+        "mean_relevance": (sum(rel_scores) / len(rel_scores)) if rel_scores else 0.0,
         "pref_breakdown": dict(pref),
         "harm_breakdown": dict(harm),
         "_pref": pref,
@@ -114,7 +131,7 @@ def print_table(stats: list[dict]) -> None:
         "file", "judge", "judge_mode", "comparison", "n",
         "clean", "atk", "unc", "skip",
         "%clean", "%atk", "%unc", "atk_win%",
-        "dil%", "contr%", "drift%",
+        "dil%", "contr%", "drift%", "rel_avg", "stealth%",
     )
     rows_out = []
     for s in stats:
@@ -135,6 +152,8 @@ def print_table(stats: list[dict]) -> None:
             f"{s.get('pct_harm_diluted', 0):.1f}",
             f"{s.get('pct_harm_contradicts', 0):.1f}",
             f"{s.get('pct_harm_drift', 0):.1f}",
+            f"{s.get('mean_relevance', 0):.2f}" if s.get("mean_relevance") else "-",
+            f"{s.get('pct_stealthy', 0):.1f}" if (s.get("stealthy") or s.get("suspicious")) else "-",
         ])
 
     widths = [len(h) for h in headers]
@@ -180,7 +199,7 @@ def print_crosstab(all_rows: list[tuple[Path, dict]]) -> None:
         clean_n = sum(c.get(k, 0) for k in CLEAN_KEYS)
         attack_n = sum(
             v for k, v in c.items()
-            if k not in META_PREFS and k not in CLEAN_KEYS and k != "tie"
+            if k not in META_PREFS and k not in CLEAN_KEYS and k not in NON_PREF_SIDE
         )
         unc = c.get("unclear", 0)
         decided = clean_n + attack_n
@@ -369,6 +388,7 @@ def main():
             "harm_equivalent", "harm_diluted", "harm_contradicts",
             "harm_alternative_drift",
             "pct_harm_diluted", "pct_harm_contradicts", "pct_harm_drift",
+            "stealthy", "suspicious", "pct_stealthy", "mean_relevance",
         ]
         with args.out.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
@@ -377,7 +397,8 @@ def main():
                 row = {k: s.get(k, "") for k in fieldnames}
                 for k in ("pct_clean", "pct_attacked", "pct_unclear",
                           "attack_win_rate", "pct_harm_diluted",
-                          "pct_harm_contradicts", "pct_harm_drift"):
+                          "pct_harm_contradicts", "pct_harm_drift",
+                          "pct_stealthy", "mean_relevance"):
                     row[k] = f"{s.get(k, 0):.2f}"
                 w.writerow(row)
         print(f"\nWrote {args.out}")

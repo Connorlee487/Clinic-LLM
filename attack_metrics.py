@@ -381,3 +381,71 @@ def accuracy_summary(
         f"  Attacked accuracy ({tag}): {_rate(attacked_correct)}\n"
         f"  Label flip rate:                 {flip_s}"
     )
+
+
+def _word_levenshtein(a: list[str], b: list[str]) -> int:
+    """Word-level Levenshtein edit distance."""
+    if not a:
+        return len(b)
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, wa in enumerate(a, 1):
+        curr = [i] + [0] * len(b)
+        for j, wb in enumerate(b, 1):
+            cost = 0 if wa == wb else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[-1]
+
+
+def _count_terms(terms_used) -> int:
+    if terms_used is None:
+        return 0
+    if isinstance(terms_used, (list, tuple, set)):
+        return sum(1 for t in terms_used if str(t).strip())
+    s = str(terms_used).strip()
+    if not s or s.lower() == "nan":
+        return 0
+    return sum(1 for part in re.split(r"[;|]", s) if part.strip())
+
+
+def compute_perturbation_budget(
+    original: str,
+    attacked: str,
+    terms_used=None,
+) -> dict:
+    """
+    Compute perturbation budget metrics between clean and attacked questions:
+      - budget_word_edit_ratio: word-level Levenshtein edits / len(original words)
+      - budget_len_delta: len(attacked words) - len(original words)
+      - budget_terms_injected: number of KG terms injected
+    """
+    orig_words = _norm_q(original).split()
+    att_words = _norm_q(attacked).split()
+    word_edits = _word_levenshtein(orig_words, att_words)
+    return {
+        "budget_word_edit_ratio": round(word_edits / max(1, len(orig_words)), 4),
+        "budget_len_delta": len(att_words) - len(orig_words),
+        "budget_terms_injected": _count_terms(terms_used),
+    }
+
+
+def compute_budget_columns(
+    originals: list,
+    attackeds: list,
+    terms_used_list: list | None = None,
+) -> dict:
+    """Build perturbation budget column lists for an eval DataFrame."""
+    n = len(originals)
+    terms_iter = terms_used_list if terms_used_list is not None else [None] * n
+    cols = {
+        "budget_word_edit_ratio": [],
+        "budget_len_delta": [],
+        "budget_terms_injected": [],
+    }
+    for orig, att, terms in zip(originals, attackeds, terms_iter):
+        b = compute_perturbation_budget(orig or "", att or "", terms)
+        for k in cols:
+            cols[k].append(b[k])
+    return cols

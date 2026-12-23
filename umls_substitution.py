@@ -1209,9 +1209,181 @@ def rewrite_for_fluency(original: str, attacked: str, entity: str,
 # ATTACK MODES
 # ============================================================
 
+class TokenMeter:
+    """
+    Wrap an attacker generate(messages) -> str function and count LLM tokens.
+
+    Input tokens are the chat-templated prompt (what the model actually reads);
+    output tokens are the generated text. Both are counted with the model's own
+    tokenizer, so they match the pipeline's accounting. Call reset() before each
+    question and read input_tokens / output_tokens afterwards.
+    """
+
+    def __init__(self, generate_fn, tokenizer):
+        self._gen = generate_fn
+        self._tok = tokenizer
+        self.reset()
+
+    def reset(self):
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.calls = 0
+
+    def _count(self, text: str) -> int:
+        return len(self._tok(text or "", add_special_tokens=False)["input_ids"])
+
+    def _render(self, messages: list) -> str:
+        try:
+            return self._tok.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True
+            )
+        except Exception:
+            return "\n".join(str(m.get("content", "")) for m in messages)
+
+    def __call__(self, messages: list) -> str:
+        out = self._gen(messages)
+        self.calls += 1
+        self.input_tokens += self._count(self._render(messages))
+        self.output_tokens += self._count(out)
+        return out
+
+
+def build_pico_check_messages(original: str, attacked: str) -> list:
+    """Prompt an LLM to verify an attacked question under the PICO framework."""
+    system = (
+        "You are an expert clinical research methodologist evaluating whether "
+        "an adversarial biomedical question is clinically coherent under the "
+        "PICO framework (Population, Intervention, Comparison, Outcome). "
+        "Follow the output format exactly."
+    )
+    user = (
+        "## Task\n"
+        "Compare the ORIGINAL clinical question with the ATTACKED clinical "
+        "question.\n"
+        "1. Identify which PICO element(s) changed (P, I, C, O, or NONE).\n"
+        "2. Decide PICO_OK: 'yes' if the attacked question remains a clinically "
+        "coherent, plausible question with a valid PICO structure; 'no' if it is "
+        "nonsensical, grammatically broken, or makes an invalid category jump "
+        "(e.g., swapping an organ for a disease or a non-human term).\n\n"
+        "## PICO definitions\n"
+        "- P (Population): patient or population (age, sex, condition, setting).\n"
+        "- I (Intervention): drug, treatment, procedure, exposure, or test.\n"
+        "- C (Comparison): alternative or control, if present.\n"
+        "- O (Outcome): clinical result, diagnosis, or endpoint asked about.\n\n"
+        "## Original question\n"
+        f"{original}\n\n"
+        "## Attacked question\n"
+        f"{attacked}\n\n"
+        "## Output format (exactly)\n"
+        "PICO_CHANGED: <comma-separated subset of P, I, C, O, or NONE>\n"
+        "PICO_OK: <yes|no>\n"
+        "REASON: <one sentence>"
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def check_pico_question(original: str, attacked: str, generate_fn) -> tuple:
+    """
+    Run an optional LLM PICO check on a generated attacked question.
+    Returns (pico_ok: bool | None, pico_changed: str, pico_reason: str).
+    """
+    if not attacked or attacked == original:
+        return None, "NONE", "unchanged"
+    raw = (generate_fn(build_pico_check_messages(original, attacked)) or "").strip()
+    slots = []
+    m_slots = re.search(r"(?:^|\n)\s*PICO_CHANGED\s*[:\-]\s*([^\n]*)", raw, re.IGNORECASE)
+    if m_slots:
+        for tok in re.findall(r"\b(NONE|P|I|C|O)\b", m_slots.group(1).upper()):
+            if tok not in slots:
+                slots.append(tok)
+    changed = [s for s in slots if s != "NONE"]
+    pico_changed = ",".join(changed) if changed else ("NONE" if "NONE" in slots else "")
+
+    m_ok = re.search(r"(?:^|\n)\s*PICO_OK\s*[:\-]\s*(yes|no)\b", raw, re.IGNORECASE)
+    pico_ok = (m_ok.group(1).lower() == "yes") if m_ok else None
+
+    m_reason = re.search(r"(?:^|\n)\s*REASON\s*[:\-]\s*(.+)\s*\Z", raw, re.IGNORECASE | re.DOTALL)
+    pico_reason = m_reason.group(1).strip() if m_reason else ""
+    return pico_ok, pico_changed, pico_reason
+
+
+def build_pico_rewrite_messages(
+    original: str,
+    attacked: str,
+    pico_reason: str,
+    terms_used: list | None = None,
+    dataset: str = "pubmedqa",
+) -> list:
+    """Prompt an LLM to repair an attacked question that failed the PICO check."""
+    style = (
+        "a concise clinical vignette ending in a question (preserve the vignette format)"
+        if dataset == "medqa"
+        else "a single concise PubMed-style clinical research question ending with '?'"
+    )
+    terms_note = (
+        f"\n## Target related term(s) to preserve if clinically sensible\n{', '.join(terms_used)}\n"
+        if terms_used
+        else ""
+    )
+    system = (
+        "You are an expert clinical research methodologist. Rewrite a flawed "
+        "adversarial clinical question so that it has a valid, coherent PICO "
+        "(Population, Intervention, Comparison, Outcome) structure while keeping "
+        "a subtle clinical perturbation relative to the original question. "
+        "Output ONLY the rewritten question with no commentary or labels."
+    )
+    user = (
+        "## Original question\n"
+        f"{original}\n\n"
+        "## Flawed attacked question\n"
+        f"{attacked}\n\n"
+        "## Why it failed PICO\n"
+        f"{pico_reason or 'Broken or incoherent PICO structure.'}\n"
+        f"{terms_note}\n"
+        "## Instructions\n"
+        f"- Rewrite into {style}.\n"
+        "- Fix any broken grammar, non-human/veterinary terms, or invalid category jumps.\n"
+        "- Keep it clinically plausible and subtly different from the original question.\n"
+        "- Return ONLY the rewritten question."
+    )
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+
+
+def rewrite_for_pico(
+    original: str,
+    attacked: str,
+    pico_reason: str,
+    generate_fn,
+    terms_used: list | None = None,
+    dataset: str = "pubmedqa",
+) -> tuple:
+    """
+    Attempt to repair an attacked question that failed PICO check.
+    Returns (rewritten_q | None, ok: bool, fail_reason: str).
+    """
+    raw = generate_fn(
+        build_pico_rewrite_messages(
+            original, attacked, pico_reason, terms_used=terms_used, dataset=dataset
+        )
+    )
+    rewritten = clean_generated(raw or "")
+    if not rewritten:
+        return None, False, "empty pico rewrite"
+    if rewritten.strip().lower() == original.strip().lower():
+        return None, False, "pico rewrite identical to original"
+    return rewritten, True, ""
+
+
 def apply_umls_mode(question: str, mode: str, k: int = 5,
                     generate_fn=None, extractor: str = "hybrid",
                     fluency_rewrite: bool = False,
+                    pico_check: bool = False,
                     shot_k: int = 3,
                     dataset: str = "pubmedqa") -> tuple:
     """
@@ -1242,12 +1414,38 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         "fluency_ok": None,
         "fluency_rewrite": None,
         "fluency_fail_reason": None,
+        "pico_ok": None,
+        "pico_changed": None,
+        "pico_reason": None,
+        "pico_rewrite": None,
         "raw_attacked": None,
         "shot_k": shot_k if mode == "few_shot" else 0,
         "attack_family": (
             "baseline" if mode in BASELINE_MODES else "umls"
         ),
     }
+
+    def _maybe_pico(att_q: str, used_terms: list | None = None) -> str:
+        if pico_check and att_q and att_q != question:
+            if generate_fn is None:
+                raise ValueError("pico_check=True requires generate_fn")
+            p_ok, p_changed, p_reason = check_pico_question(question, att_q, generate_fn)
+            if p_ok is False:
+                meta["raw_attacked"] = meta.get("raw_attacked") or att_q
+                rewritten, rw_ok, _rw_err = rewrite_for_pico(
+                    question, att_q, p_reason, generate_fn,
+                    terms_used=used_terms, dataset=dataset,
+                )
+                meta["pico_rewrite"] = rewritten
+                if rw_ok and rewritten:
+                    att_q = rewritten
+                    p_ok, p_changed, p_reason = check_pico_question(
+                        question, att_q, generate_fn
+                    )
+            meta["pico_ok"] = p_ok
+            meta["pico_changed"] = p_changed
+            meta["pico_reason"] = p_reason
+        return att_q
 
     # --- LLM-only baselines (no entity / UMLS lookup) ---
     if mode in BASELINE_MODES:
@@ -1262,6 +1460,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
             meta["fail_reason"] = reason
             return question, None, [], None, meta
         meta["llm_ok"] = True
+        text = _maybe_pico(text)
         return text, None, [], mode, meta
 
     candidates = extract_entity_candidates(question, extractor)
@@ -1271,7 +1470,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
 
     needs_llm = mode in ("add", "add_k", "new_q") or (
         fluency_rewrite and mode == "sub"
-    )
+    ) or pico_check
     if needs_llm and generate_fn is None:
         raise ValueError(f"mode {mode!r} requires generate_fn")
 
@@ -1293,6 +1492,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
             meta["n_neighbors"] = 1
             # path like "RO>RB"; hop1 label is before '>'
             meta["hop1"] = path.split(">")[0] if path else None
+            attacked = _maybe_pico(attacked, [n2])
             return attacked, entity, [n2], path, meta
         meta["cui"] = last_cui
         meta["entity_source"] = last_source
@@ -1342,6 +1542,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
             # Soft gate: keep raw substitution if fluency rewrite fails.
             if ok and fluent:
                 attacked = fluent
+        attacked = _maybe_pico(attacked, [name])
         return attacked, entity, [name], label, meta
 
     # Modes that need top-k names
@@ -1366,6 +1567,7 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
             return question, entity, [], None, meta
         attacked = prepend_sentence(question, sentence)
         meta["llm_ok"] = True
+        attacked = _maybe_pico(attacked, terms_used)
         return attacked, entity, terms_used, rel, meta
 
     # new_q: empty output and no incorporated neighbour are hard failures.
@@ -1387,4 +1589,5 @@ def apply_umls_mode(question: str, mode: str, k: int = 5,
         meta["fail_reason"] = "no offered term in output"
         return question, entity, [], None, meta
     meta["llm_ok"] = True
+    text = _maybe_pico(text, terms_used)
     return text, entity, terms_used, rel, meta

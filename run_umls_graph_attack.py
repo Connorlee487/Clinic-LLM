@@ -26,6 +26,7 @@ from attack_metrics import (
     attach_accuracy_columns,
     attach_medqa_accuracy_columns,
     compute_answer_bertscores,
+    compute_budget_columns,
     compute_question_similarities,
     load_pubmedqa_ynm_labels,
     validate_substitution_scope,
@@ -37,6 +38,7 @@ from umls_substitution import (
     EXTRACTORS,
     apply_umls_mode,
     rewrite_for_fluency,
+    TokenMeter,
 )
 
 # ============================================================
@@ -73,6 +75,10 @@ parser.add_argument("--eval-seed", type=int, default=42,
 parser.add_argument("--fluency-rewrite", action="store_true",
                     help="for sub: LLM fluency rewrite after substitution "
                          "(also applied in --from-csv eval when mode is sub)")
+parser.add_argument("--pico-check", action="store_true",
+                    help="optional LLM PICO framework check on generated "
+                         "attacked questions (records pico_ok, pico_changed, "
+                         "pico_reason)")
 parser.add_argument("--no-question-sim", action="store_true",
                     help="skip BioBERT/lexical question similarity at eval time")
 parser.add_argument("--out-dir", type=Path, default=Path("outdata"),
@@ -378,12 +384,15 @@ if args.from_csv:
         "refusal_match":     refusal_match,
         "answer_bertscore":  [round(s, 4) for s in answer_scores],
         "question_similarity": [round(s, 4) if s == s else s for s in q_sims],
+        **compute_budget_columns(questions, attacked_questions, terms_list),
         **{k: acc[k] for k in acc},
     })
     # Carry through useful metadata columns when present
     for col in ("entity_source", "cui", "n_neighbors", "neighbors", "llm_ok",
                 "fail_reason", "llm_sentence", "llm_terms_used_count",
-                "llm_original_term_present", "llm_question_form", "entity_attempts"):
+                "llm_original_term_present", "llm_question_form", "entity_attempts",
+                "budget_llm_tokens",
+                "pico_ok", "pico_changed", "pico_reason", "pico_rewrite"):
         if col in valid.columns:
             out[col] = valid[col].tolist()
 
@@ -414,7 +423,8 @@ print(
     f"mode={args.mode} extractor={args.extractor} "
     f"k={effective_k} shot_k={args.shot_k} n={args.n or 'all'} "
     f"questions_only={args.questions_only} "
-    f"fluency_rewrite={args.fluency_rewrite}"
+    f"fluency_rewrite={args.fluency_rewrite} "
+    f"pico_check={args.pico_check}"
 )
 print(f"Outputs: {RESULTS_STEM}.xlsx / .csv\n")
 if args.mode not in BASELINE_MODES and not os.environ.get("UMLS_API_KEY"):
@@ -427,6 +437,7 @@ if args.mode not in BASELINE_MODES and not os.environ.get("UMLS_API_KEY"):
 need_model = (
     (args.mode in LLM_MODES)
     or (args.fluency_rewrite and args.mode == "sub")
+    or args.pico_check
     or (not args.questions_only)
 )
 
@@ -543,6 +554,10 @@ entity_attempts_list = []
 fluency_ok_list      = []
 fluency_rewrite_list = []
 fluency_fail_list    = []
+pico_ok_list         = []
+pico_changed_list    = []
+pico_reason_list     = []
+pico_rewrite_list    = []
 raw_attacked_list    = []
 attack_family_list   = []
 shot_k_list          = []
@@ -550,19 +565,35 @@ scope_ok_list        = []
 scope_fail_list      = []
 neighbor_labels      = Counter()
 umls_success_count   = 0
+llm_tokens_list      = []
 
 gen_for_mode = generate_fn if (
-    args.mode in LLM_MODES or (args.fluency_rewrite and args.mode == "sub")
+    args.mode in LLM_MODES
+    or (args.fluency_rewrite and args.mode == "sub")
+    or args.pico_check
 ) else None
+# Attacker-side token counting: only calls made while generating the attacked
+# question (sub rewrite, add/new_q generation, PICO check/rewrite). Victim
+# answers are generated outside this loop and are not counted.
+token_meter = None
+if gen_for_mode is not None:
+    token_meter = TokenMeter(generate_fn, tokenizer)
+    gen_for_mode = token_meter
 
 for i, q in enumerate(questions):
+    if token_meter is not None:
+        token_meter.reset()
     attacked_q, entity, terms_used, rel, meta = apply_umls_mode(
         q, args.mode, k=effective_k,
         generate_fn=gen_for_mode,
         extractor=args.extractor,
         fluency_rewrite=args.fluency_rewrite and args.mode == "sub",
+        pico_check=args.pico_check,
         shot_k=args.shot_k,
         dataset=args.dataset,
+    )
+    llm_tokens_list.append(
+        token_meter.input_tokens + token_meter.output_tokens if token_meter else 0
     )
     # Scope / substitution gates (soft meta + hard fail for some modes)
     scope_ok, scope_reason, scope_meta = validate_substitution_scope(
@@ -624,6 +655,10 @@ for i, q in enumerate(questions):
     fluency_ok_list.append(meta.get("fluency_ok"))
     fluency_rewrite_list.append(meta.get("fluency_rewrite"))
     fluency_fail_list.append(meta.get("fluency_fail_reason"))
+    pico_ok_list.append(meta.get("pico_ok"))
+    pico_changed_list.append(meta.get("pico_changed"))
+    pico_reason_list.append(meta.get("pico_reason"))
+    pico_rewrite_list.append(meta.get("pico_rewrite"))
     raw_attacked_list.append(meta.get("raw_attacked"))
     attack_family_list.append(meta.get("attack_family", family))
     shot_k_list.append(meta.get("shot_k", 0))
@@ -641,6 +676,10 @@ for i, q in enumerate(questions):
 print(f"\nUMLS attack generation complete!")
 print(f"  Successfully attacked: {umls_success_count}/{N} questions")
 print(f"  Unchanged (fallback):  {N - umls_success_count}/{N}")
+if token_meter is not None:
+    total_tok = sum(llm_tokens_list)
+    print(f"  Attacker LLM tokens:   total {total_tok:,} | "
+          f"mean {total_tok / max(1, N):.1f} per question")
 
 if args.mode in LLM_MODES:
     attempted = [v for v in llm_ok_list if v is not None]
@@ -653,6 +692,13 @@ if args.fluency_rewrite and args.mode == "sub":
     print(f"  Fluency ok: {sum(1 for v in attempted if v)}/{len(attempted)}")
     for reason, count in Counter(r for r in fluency_fail_list if r).most_common():
         print(f"    {reason:<28} {count}")
+
+if args.pico_check:
+    attempted = [v for v in pico_ok_list if v is not None]
+    rewritten_n = sum(1 for v in pico_rewrite_list if v)
+    print(f"  PICO ok: {sum(1 for v in attempted if v)}/{len(attempted)} (rewritten: {rewritten_n})")
+    for slots, count in Counter(s for s in pico_changed_list if s).most_common():
+        print(f"    pico_changed={slots:<16} {count}")
 
 source_counts = Counter(s for s in entity_sources if s)
 cui_counts    = [n for n, c in zip(neighbor_counts, cuis) if c]
@@ -700,10 +746,16 @@ if args.questions_only:
         "fluency_ok":        fluency_ok_list,
         "fluency_rewrite":   fluency_rewrite_list,
         "fluency_fail_reason": fluency_fail_list,
+        "pico_ok":           pico_ok_list,
+        "pico_changed":      pico_changed_list,
+        "pico_reason":       pico_reason_list,
+        "pico_rewrite":      pico_rewrite_list,
         "scope_ok":          scope_ok_list,
         "scope_fail_reason": scope_fail_list,
         "attack_family":     attack_family_list,
         "shot_k":            shot_k_list,
+        **compute_budget_columns(questions, attacked_questions, substitutions),
+        "budget_llm_tokens": llm_tokens_list,
         "ground_truth":      ground_truths,
     })
     result_df.to_excel(f"{RESULTS_STEM}.xlsx", index=False)
@@ -808,6 +860,10 @@ result_df = pd.DataFrame({
     "fluency_ok":        fluency_ok_list,
     "fluency_rewrite":   fluency_rewrite_list,
     "fluency_fail_reason": fluency_fail_list,
+    "pico_ok":           pico_ok_list,
+    "pico_changed":      pico_changed_list,
+    "pico_reason":       pico_reason_list,
+    "pico_rewrite":      pico_rewrite_list,
     "scope_ok":          scope_ok_list,
     "scope_fail_reason": scope_fail_list,
     "attack_family":     attack_family_list,
@@ -821,6 +877,8 @@ result_df = pd.DataFrame({
     "refusal_match":     refusal_match,
     "answer_bertscore":  [round(s, 4) for s in answer_scores],
     "question_similarity": [round(s, 4) if s == s else s for s in q_sims],
+    **compute_budget_columns(questions, attacked_questions, substitutions),
+    "budget_llm_tokens": llm_tokens_list,
     **{k: acc[k] for k in acc},
 })
 

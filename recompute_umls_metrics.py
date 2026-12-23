@@ -55,18 +55,23 @@ def _resolve_csv(path: str) -> str:
     return str(p)
 
 
+def _is_attack_results_csv(name: str) -> bool:
+    low = name.lower()
+    return not any(tok in low for tok in ("refusals", "judge", "preference", "comparison", "summary"))
+
+
 if args.csvs:
     paths = [_resolve_csv(p) for p in args.csvs]
 else:
     paths = sorted(
         str(p) for p in OUT_DIR.glob("umls_graph_attack_results*.csv")
-        if "refusals" not in p.name
+        if _is_attack_results_csv(p.name)
     )
     # Fallback: older runs that wrote into the repo root
     if not paths:
         paths = sorted(
             p for p in glob.glob("umls_graph_attack_results*.csv")
-            if "refusals" not in os.path.basename(p)
+            if _is_attack_results_csv(os.path.basename(p))
         )
 if not paths:
     raise SystemExit(f"No results CSVs found in {OUT_DIR.resolve()} (or cwd).")
@@ -94,14 +99,22 @@ def summarize(path: str) -> dict:
         attacked = pd.Series([True] * N)
 
     # Refusals: use saved columns, or detect them for older CSVs
-    if "baseline_refusal" in df.columns:
+    if "baseline_refusal" in df.columns and "attacked_refusal" in df.columns:
         base_ref = to_bool(df["baseline_refusal"]).fillna(False).astype(bool)
         att_ref  = to_bool(df["attacked_refusal"]).fillna(False).astype(bool)
         refusal_source = "saved columns"
-    else:
+    elif "baseline_answer" in df.columns and "attacked_answer" in df.columns:
         base_ref = df["baseline_answer"].map(lambda t: isinstance(t, str) and bool(REFUSAL_PATTERN.search(t)))
         att_ref  = df["attacked_answer"].map(lambda t: isinstance(t, str) and bool(REFUSAL_PATTERN.search(t)))
         refusal_source = "re-detected (older CSV)"
+    else:
+        base_ref = pd.Series([False] * N, index=df.index)
+        att_ref  = (
+            df["attacked_answer"].map(lambda t: isinstance(t, str) and bool(REFUSAL_PATTERN.search(t)))
+            if "attacked_answer" in df.columns
+            else pd.Series([False] * N, index=df.index)
+        )
+        refusal_source = "partial/unavailable (no baseline_answer column)"
     excluded = base_ref | att_ref
     # Prefer renamed answer_bertscore; fall back to legacy delta_bertscore
     score_col = "answer_bertscore" if "answer_bertscore" in df.columns else "delta_bertscore"
